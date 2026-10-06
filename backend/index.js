@@ -2,18 +2,20 @@ const { createConfig } = require('./config');
 const { createApp } = require('./app');
 const { initializeDatabase } = require('./db');
 const { createLogger } = require('./logging/logger');
+const { createMarketIntelligence } = require('./market');
 
 async function startServer() {
   const config = createConfig();
   const logger = createLogger(config.logLevel);
   const db = await initializeDatabase(config.databaseUrl);
-  const app = createApp({ ...config, db });
+  const marketIntelligence = createMarketIntelligence({ config, db });
+  const app = createApp({ ...config, db, marketIntelligence });
 
   app.locals.db = db;
   app.locals.logger = logger;
 
   app.listen(config.apiPort, () => {
-    logger.info(`TRYN phase 1 foundation running on http://localhost:${config.apiPort}`);
+    logger.info(`TRYN phase 2 market intelligence running on http://localhost:${config.apiPort}`);
   });
 
   return app;

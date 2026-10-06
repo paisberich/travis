@@ -27,6 +27,29 @@ const migrations = [
     source TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
   )`,
+  `CREATE TABLE IF NOT EXISTS market_intelligence_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    token_address TEXT NOT NULL,
+    pair_address TEXT NOT NULL,
+    chain_id TEXT NOT NULL DEFAULT 'solana',
+    captured_at TEXT NOT NULL,
+    source_fetched_at TEXT NOT NULL,
+    source TEXT NOT NULL,
+    price_usd REAL,
+    liquidity_usd REAL,
+    market_cap_usd REAL,
+    fdv_usd REAL,
+    volume_5m_usd REAL,
+    volume_1h_usd REAL,
+    transactions_5m_total INTEGER,
+    data_quality_status TEXT NOT NULL,
+    candidate_json TEXT NOT NULL,
+    UNIQUE(pair_address, source_fetched_at)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_market_intelligence_token_captured
+    ON market_intelligence_snapshots(token_address, captured_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_market_intelligence_pair_captured
+    ON market_intelligence_snapshots(pair_address, captured_at DESC)`,
   `CREATE TABLE IF NOT EXISTS signals (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     symbol TEXT NOT NULL,
@@ -64,11 +87,14 @@ const migrations = [
 ];
 
 async function initializeDatabase(databaseUrl = './data/tryn.db') {
-  const resolvedPath = path.isAbsolute(databaseUrl)
+  const isMemoryDatabase = databaseUrl === ':memory:';
+  const resolvedPath = isMemoryDatabase
     ? databaseUrl
-    : path.resolve(process.cwd(), databaseUrl);
+    : path.isAbsolute(databaseUrl)
+      ? databaseUrl
+      : path.resolve(process.cwd(), databaseUrl);
 
-  fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
+  if (!isMemoryDatabase) fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
 
   const db = new Database(resolvedPath);
   db.pragma('journal_mode = WAL');
@@ -78,9 +104,10 @@ async function initializeDatabase(databaseUrl = './data/tryn.db') {
     db.exec(migration);
   }
 
-  db.prepare(
-    `INSERT OR IGNORE INTO system_metadata (key, value) VALUES ('schema_version', '1')`
-  ).run();
+  db.prepare(`
+    INSERT INTO system_metadata (key, value) VALUES ('schema_version', '2')
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
+  `).run();
 
   db.prepare(
     `INSERT OR IGNORE INTO system_metadata (key, value) VALUES ('system_mode', 'PAPER')`
