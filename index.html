@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>TRAVIS SCOTT</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<div class="screen">
+
+  <header class="header header--home">
+    <h1 class="wordmark wordmark--large">TRAVIS SCOTT</h1>
+    <div class="status-row status-row--home">
+      <span class="status-dot" id="statusDot"></span>
+      <span class="status-text" id="statusText">OFFLINE</span>
+    </div>
+    <div class="power-control">
+      <button class="power-btn" id="powerBtn" aria-pressed="false">ON</button>
+    </div>
+  </header>
+
+  <section class="dashboard" aria-label="Account overview">
+    <div class="metric-grid">
+      <div class="metric">
+        <p class="metric-label">BALANCE</p>
+        <p class="metric-value" id="metricBalance">—</p>
+      </div>
+      <div class="metric">
+        <p class="metric-label">TODAY'S P&amp;L</p>
+        <p class="metric-value" id="metricPnl">—</p>
+      </div>
+      <div class="metric">
+        <p class="metric-label">OPEN POSITIONS</p>
+        <p class="metric-value" id="metricPositions">—</p>
+      </div>
+      <div class="metric">
+        <p class="metric-label">WIN RATE</p>
+        <p class="metric-value neutral" id="metricWinRate">—</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="activity" aria-label="Recent activity">
+    <p class="section-label">RECENT ACTIVITY</p>
+    <div class="activity-panel">
+      <p class="activity-message" id="activityMessage">TRAVIS SCOTT is currently offline.</p>
+      <p class="activity-timestamp" id="activityTimestamp">just now</p>
+    </div>
+  </section>
+
+</div>
+
+<nav class="nav" aria-label="Primary">
+  <div class="nav-inner">
+    <a class="nav-item is-active" href="index.html">HOME</a>
+    <a class="nav-item" href="live.html">LIVE</a>
+    <a class="nav-item" href="positions.html">POSITIONS</a>
+    <a class="nav-item" href="wallet.html">WALLET</a>
+    <a class="nav-item" href="settings.html">SETTINGS</a>
+  </div>
+</nav>
+
+<script src="mock-data.js"></script>
+<script src="app.js"></script>
+<script src="home.js"></script>
+</body>
+</html>

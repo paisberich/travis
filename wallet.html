@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>TRAVIS SCOTT — WALLET</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<div class="screen">
+
+  <header class="header">
+    <h1 class="wordmark">TRAVIS SCOTT</h1>
+    <p class="header-sub">WALLET</p>
+    <div class="header-status">
+      <span class="status-dot is-live"></span>
+      <span class="header-status-text" id="walletStatusText">CONNECTED</span>
+    </div>
+  </header>
+
+  <section class="balance-panel" aria-label="Total balance">
+    <p class="balance-label">TOTAL BALANCE</p>
+    <p class="balance-value" id="totalBalance">$0.00</p>
+    <div class="balance-split">
+      <div class="balance-split-item">
+        <p class="balance-split-label">AVAILABLE</p>
+        <p class="balance-split-value" id="availableBalance">$0.00</p>
+      </div>
+      <div class="balance-split-item">
+        <p class="balance-split-label">IN POSITIONS</p>
+        <p class="balance-split-value" id="inPositionsBalance">$0.00</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" aria-label="Performance">
+    <p class="section-label">PERFORMANCE</p>
+    <div class="performance-panel" id="performancePanel"></div>
+  </section>
+
+  <section class="section" aria-label="Balance chart">
+    <div class="chart-panel">
+      <div class="chart-svg-wrap">
+        <svg id="balanceChart" viewBox="0 0 400 110" preserveAspectRatio="none" role="img" aria-label="Simulated balance movement"></svg>
+      </div>
+      <div class="chart-time-labels">
+        <span>-6D</span>
+        <span>-5D</span>
+        <span>-4D</span>
+        <span>-3D</span>
+        <span>-2D</span>
+        <span>-1D</span>
+        <span>TODAY</span>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" aria-label="Wallet information">
+    <p class="section-label">WALLET</p>
+    <div class="wallet-panel">
+      <div class="wallet-row">
+        <span class="wallet-label">ADDRESS</span>
+        <div class="wallet-address-value">
+          <span class="wallet-address" id="walletAddress">7xK...9P2</span>
+          <button class="copy-btn" id="copyBtn">COPY</button>
+        </div>
+      </div>
+      <div class="wallet-row">
+        <span class="wallet-label">NETWORK</span>
+        <span class="wallet-value" id="walletNetwork">SOLANA</span>
+      </div>
+      <div class="wallet-row">
+        <span class="wallet-label">STATUS</span>
+        <span class="wallet-value" id="walletStatusValue">CONNECTED</span>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" aria-label="Capital allocation">
+    <p class="section-label">CAPITAL ALLOCATION</p>
+    <div class="wallet-panel" id="allocationPanel"></div>
+  </section>
+
+  <div class="bottom-spacer"></div>
+</div>
+
+<nav class="nav" aria-label="Primary">
+  <div class="nav-inner">
+    <a class="nav-item" href="index.html">HOME</a>
+    <a class="nav-item" href="live.html">LIVE</a>
+    <a class="nav-item" href="positions.html">POSITIONS</a>
+    <a class="nav-item is-active" href="wallet.html">WALLET</a>
+    <a class="nav-item" href="settings.html">SETTINGS</a>
+  </div>
+</nav>
+
+<script src="mock-data.js"></script>
+<script src="app.js"></script>
+<script src="wallet.js"></script>
+</body>
+</html>

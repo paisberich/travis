@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>TRAVIS SCOTT — LIVE</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<div class="screen">
+
+  <header class="header">
+    <h1 class="wordmark">TRAVIS SCOTT</h1>
+    <div class="status-row">
+      <span class="status-dot is-live"></span>
+      <span class="status-text">ONLINE</span>
+    </div>
+  </header>
+
+  <section class="section" aria-label="Live scanner">
+    <p class="section-label">LIVE SCANNER</p>
+    <div class="scanner-panel">
+      <div class="scanner-top">
+        <span class="scanner-symbol" id="scannerSymbol">$TOKEN</span>
+        <span class="scanner-network" id="scannerNetwork">SOLANA</span>
+      </div>
+      <div class="scanner-stats">
+        <div class="scanner-stat">
+          <span class="scanner-stat-value" id="scannerCap">$124K</span>
+          <span class="scanner-stat-label">MARKET CAP</span>
+        </div>
+        <div class="scanner-stat">
+          <span class="scanner-stat-value" id="scannerLiq">$38K</span>
+          <span class="scanner-stat-label">LIQUIDITY</span>
+        </div>
+        <div class="scanner-stat">
+          <span class="scanner-stat-value" id="scannerAge">4m</span>
+          <span class="scanner-stat-label">AGE</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" aria-label="Price chart">
+    <div class="chart-panel">
+      <div class="chart-head">
+        <span class="chart-price" id="chartPrice">$0.001240</span>
+        <span class="chart-delta" id="chartDelta">+0.00%</span>
+      </div>
+      <div class="chart-svg-wrap">
+        <svg id="priceChart" viewBox="0 0 400 120" preserveAspectRatio="none" role="img" aria-label="Simulated price movement"></svg>
+      </div>
+      <div class="chart-time-labels">
+        <span>-5m</span>
+        <span>-4m</span>
+        <span>-3m</span>
+        <span>-2m</span>
+        <span>-1m</span>
+        <span>NOW</span>
+      </div>
+    </div>
+    <div class="volume-panel">
+      <p class="volume-head">VOLUME</p>
+      <div class="volume-bars" id="volumeBars"></div>
+    </div>
+  </section>
+
+  <section class="section" aria-label="Analysis">
+    <p class="section-label">TRAVIS SCOTT ANALYSIS</p>
+    <div class="analysis-panel" id="analysisPanel"></div>
+  </section>
+
+  <section class="section" aria-label="Current activity">
+    <p class="section-label">CURRENT ACTIVITY</p>
+    <div class="log-panel" id="logPanel"></div>
+  </section>
+
+  <div class="bottom-spacer"></div>
+</div>
+
+<nav class="nav" aria-label="Primary">
+  <div class="nav-inner">
+    <a class="nav-item" href="index.html">HOME</a>
+    <a class="nav-item is-active" href="live.html">LIVE</a>
+    <a class="nav-item" href="positions.html">POSITIONS</a>
+    <a class="nav-item" href="wallet.html">WALLET</a>
+    <a class="nav-item" href="settings.html">SETTINGS</a>
+  </div>
+</nav>
+
+<script src="mock-data.js"></script>
+<script src="app.js"></script>
+<script src="live.js"></script>
+</body>
+</html>
