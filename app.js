@@ -178,20 +178,30 @@ window.TS = (function () {
    * Copies text to the clipboard and gives a button brief feedback.
    * Local only — never sends the value anywhere.
    */
+  function legacyCopy(text) {
+    const temp = document.createElement('textarea');
+    temp.value = text;
+    temp.style.position = 'fixed';
+    temp.style.opacity = '0';
+    document.body.appendChild(temp);
+    temp.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(temp);
+    if (!ok) throw new Error('legacy copy failed');
+  }
+
   async function copyToClipboard(text, btnEl, labels) {
     labels = labels || { idle: 'COPY', done: 'COPIED', failed: 'FAILED' };
     try {
       if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(text);
+        try {
+          await navigator.clipboard.writeText(text);
+        } catch (err) {
+          // Clipboard API exists but was blocked (permissions/policy) — retry legacy.
+          legacyCopy(text);
+        }
       } else {
-        const temp = document.createElement('textarea');
-        temp.value = text;
-        temp.style.position = 'fixed';
-        temp.style.opacity = '0';
-        document.body.appendChild(temp);
-        temp.select();
-        document.execCommand('copy');
-        document.body.removeChild(temp);
+        legacyCopy(text);
       }
       btnEl.textContent = labels.done;
       btnEl.classList.add('is-copied');
