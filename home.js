@@ -20,9 +20,10 @@
   function render() {
     const state = isOn ? data.on : data.off;
 
-    powerBtn.textContent = isOn ? 'OFF' : 'ON';
+    powerBtn.textContent = isOn ? 'ON' : 'OFF';
     powerBtn.classList.toggle('is-on', isOn);
     powerBtn.setAttribute('aria-pressed', String(isOn));
+    powerBtn.setAttribute('aria-label', isOn ? 'System is on — press to turn off' : 'System is off — press to turn on');
 
     statusDot.classList.toggle('is-on', isOn);
     statusText.textContent = isOn ? 'ONLINE' : 'OFFLINE';
