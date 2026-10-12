@@ -9,6 +9,7 @@ TRYN is the technical backend for the TRAVIS SCOTT product. The existing vanilla
 - The AI decision layer proposes `BUY`, `WAIT`, `REJECT` or `EXIT`. The independent risk engine decides whether a `BUY` is permitted and can reject it; the AI cannot override the risk engine.
 - Paper execution is simulated only. The system still has no wallet signing, no transaction broadcasting, no real order placement and no live trading.
 - `LIVE` remains rejected by configuration. The default mode is `PAPER`. A system in `OFF` rejects every action.
+- Every route that changes server state requires the operator credential `TRYN_CONTROL_TOKEN`. Without a configured token they are disabled (`503 control_disabled`); with one, a missing or wrong token is `401 unauthorized`. Read-only routes stay public.
 - Paper exits can only happen at a server-side trusted price. A price supplied by an API caller is ignored, and a missing or stale price fails the close instead of closing at a made-up value.
 - Simulated paper capital is tracked as a local accounting number with a ledger. It is not real money and implies no custody, wallet or settlement.
 - The TRAVIS SCOTT frontend remains unchanged and is not connected to the backend.
@@ -37,6 +38,10 @@ Tests use deterministic provider mocks and need no API keys or network access. T
 
 Copy `.env.example` to `.env`. `.env` and other `.env.*` files are ignored by Git; `.env.example` is intentionally tracked.
 
+`docs/configuration.md` is the complete reference: every environment variable with its default, which service each one belongs to, the operator-control contract, and the free-tier status of every provider. TRYN is built to run at zero cost — the default decision provider is deterministic and offline, market discovery needs no key, and no feature requires a paid plan or a payment method.
+
+`.env.example` is a partial template that predates Phase 3; `docs/configuration.md` is the authoritative and complete list, and the backend runs on its documented defaults when a variable is absent. Add secrets through the environment (Freebuff: Settings → Environment), not to that file.
+
 DexScreener is used without an API key. Set `DEXSCREENER_API_URL` only to change its API base URL. Helius enrichment is optional:
 
 - `HELIUS_API_KEY` enables Helius DAS `getAsset` metadata.
@@ -61,25 +66,35 @@ Market intelligence:
 - `GET /api/health` — backend health.
 - `GET /api/status` — safe system status; LIVE remains disabled.
 - `GET /api/market/status` — market provider availability without credentials.
-- `POST /api/scan` — manually run a bounded discovery scan.
+- `POST /api/scan` — manually run a bounded discovery scan. Operator credential required.
 - `GET /api/market/candidates` — most recent scan result, including filter reasons, rankings, freshness, and warnings.
 - `GET /api/market/snapshots/:tokenAddress` — recent normalized snapshots for a validated Solana address.
 
 Decisions, risk and paper trading:
 
 - `GET /api/intelligence/status` — mode, provider, risk limits, kill-switch state, open paper positions and exposure.
-- `POST /api/intelligence/evaluate` — evaluate up to 20 candidates from the most recent scan through features, AI decision, risk gate and paper execution (default 3).
+- `POST /api/intelligence/evaluate` — evaluate up to 20 candidates from the most recent scan through features, AI decision, risk gate and paper execution (default 3). Operator credential required.
 - `GET /api/intelligence/decisions` — recent AI decisions and risk decisions with their reasons and limits.
 - `GET /api/paper/positions` — open and recent simulated positions.
 - `GET /api/paper/positions/:positionId/outcomes` — recorded outcome checkpoints for a position.
-- `POST /api/paper/positions/:positionId/close` — close a simulated position at a server-side trusted price. Any `priceUsd` in the request body is ignored; `503 price_unavailable` means no usable trusted observation exists.
-- `POST /api/paper/monitor` — run one bounded monitoring cycle: mark open positions with trusted observations, enforce stop-loss and take-profit, and record outcome checkpoints. It never starts a market-discovery scan.
+- `POST /api/paper/positions/:positionId/close` — close a simulated position at a server-side trusted price. Any `priceUsd` in the request body is ignored; `503 price_unavailable` means no usable trusted observation exists. Operator credential required.
+- `POST /api/paper/monitor` — run one bounded monitoring cycle: mark open positions with trusted observations, enforce stop-loss and take-profit, and record outcome checkpoints. It never starts a market-discovery scan. Operator credential required.
 - `GET /api/paper/journal` — append-only journal of features, decisions, risk outcomes, blocked attempts, fills, lifecycles and kill-switch changes.
-- `POST /api/control/kill-switch` — engage or release the kill switch. Disabled (`503 control_disabled`) until `TRYN_CONTROL_TOKEN` is configured server-side, and it then requires that token in the `x-tryn-control-token` header.
+- `POST /api/control/kill-switch` — engage or release the kill switch. Both directions require the operator credential. Operator credential required.
 
 The same functionality is available to later backend phases through `createMarketIntelligence()` in `backend/market` and `createIntelligencePipeline()` in `backend/intelligence`. The scanner coalesces concurrent runs; subsequent calls can create new snapshots when provider data has refreshed.
 
-None of these endpoints is an authenticated control surface. They are non-trading and bounded, but before exposing the API publicly place them behind an access control layer; authentication and orchestration controls are outside Phase 3.
+### Operator control boundary
+
+Every state-changing route is behind one operator credential, supplied as `TRYN_CONTROL_TOKEN` and sent in the `x-tryn-control-token` header:
+
+- Not configured server-side: the route is disabled with `503 control_disabled`. An unauthenticated destructive surface never exists just because the environment is incomplete.
+- Configured, but the header is missing or wrong: `401 unauthorized`, recorded in the journal (never with the presented value).
+- Configured and correct: the route behaves exactly as documented above.
+
+The check runs before body validation and before the evaluate rate/concurrency guard, so an anonymous caller cannot probe the accepted range or occupy a bounded-resource window. `GET /api/intelligence/status` publishes the header name, the protected-route list and `failClosed: true` — never the value. Read-only routes stay public so the frontend can render state without a credential.
+
+This is the Phase 3 boundary: one shared token, no per-operator identity. Phase 4 adds identity and role scoping on top of the same fail-closed gate.
 
 ## Market-data behavior
 
@@ -113,7 +128,7 @@ Paper trading and pricing:
 - `TRYN_PAPER_POSITION_SIZE_USD` (25), `TRYN_PAPER_SLIPPAGE_BPS` (150 base spread), `TRYN_PAPER_FEE_BPS` (100).
 - `TRYN_PAPER_INITIAL_BALANCE_USD` (1000) seeds the simulated paper account, `TRYN_PAPER_PRICE_MAX_AGE_MS` (120000) is the maximum age of a trusted price, `TRYN_PAPER_MAX_POSITIONS_PER_CYCLE` (10) bounds one monitoring cycle and `TRYN_PAPER_TAKE_PROFIT_TARGET_INDEX` (0) selects which configured target closes a position. `TRYN_PAPER_MONITOR_ENABLED=false` disables monitoring entirely.
 - `TRYN_RISK_MIN_CASH_RESERVE_USD` (0) keeps a floor of simulated cash unused.
-- `TRYN_CONTROL_TOKEN` enables the kill-switch route. Without it the route answers `503 control_disabled`, so no unauthenticated destructive control exists.
+- `TRYN_CONTROL_TOKEN` enables every state-changing route (`/api/scan`, `/api/intelligence/evaluate`, `/api/paper/monitor`, `/api/paper/positions/:id/close`, `/api/control/kill-switch`). Without it they all answer `503 control_disabled`, so no unauthenticated destructive control exists. Generate it locally (for example `openssl rand -hex 32`); it is not a provider credential and costs nothing.
 
 Exit execution and pool impact:
 
@@ -174,7 +189,9 @@ Paper capital is not real money. There is no wallet, custody or settlement, and 
 - Anonymous `WAIT`/`REJECT` results still consume the minimum-interval window of the evaluate route.
 - Duplicate-signal state, the loss cooldown and the kill switch are durable; the in-memory duplicate map is hydrated on startup, so a restart is consistent but not transactional with an in-flight evaluation.
 - There is still no scheduler: monitoring runs when `POST /api/paper/monitor` is called.
+- Operator control is a single shared credential with no per-operator identity, scoping, rotation or lockout. Anyone holding the token has full control authority; Phase 4 replaces this with real identity.
+- The operator gate, like the evaluate guard, is per process and in memory: it protects one instance, and a refused attempt is journaled only when a pipeline (and therefore a journal) is available.
 
 ## Phase 4 handoff
 
-Phase 4 consumes the decision, risk, paper position and journal interfaces exposed by `createIntelligencePipeline()`, connects the TRAVIS SCOTT frontend to those read-only endpoints, and adds the authorization boundary for control operations plus Telegram and the orchestrator. Phase 4 must keep the risk engine as the decision authority, must not treat market ranking or AI output as an execution instruction, and must not enable LIVE mode.
+Phase 4 consumes the decision, risk, paper position and journal interfaces exposed by `createIntelligencePipeline()`, connects the TRAVIS SCOTT frontend to those read-only endpoints, and extends the existing fail-closed operator boundary with per-operator identity, scoping and rotation plus Telegram and the orchestrator. Phase 4 must keep the risk engine as the decision authority, must not treat market ranking or AI output as an execution instruction, and must not enable LIVE mode.

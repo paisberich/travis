@@ -202,7 +202,22 @@ migration adds columns idempotently on a database that already carries them (SQL
 
 ### Phase 3 API
 
-`GET /api/intelligence/status`, `POST /api/intelligence/evaluate`, `GET /api/intelligence/decisions`, `GET /api/paper/positions`, `GET /api/paper/positions/:id/outcomes`, `POST /api/paper/positions/:id/close` and `GET /api/paper/journal`. Evaluation is bounded to 20 candidates per request, closes only simulated positions, and reports `liveTradingEnabled: false` everywhere. These routes are not yet behind an authorization boundary; Phase 4 owns authentication and orchestration.
+`GET /api/intelligence/status`, `POST /api/intelligence/evaluate`, `GET /api/intelligence/decisions`, `GET /api/paper/positions`, `GET /api/paper/positions/:id/outcomes`, `POST /api/paper/positions/:id/close` and `GET /api/paper/journal`. Evaluation is bounded to 20 candidates per request, closes only simulated positions, and reports `liveTradingEnabled: false` everywhere.
+
+### Operator control boundary (remediation)
+
+Every state-changing route sits behind one operator gate in `backend/app.js`: `POST /api/scan`,
+`POST /api/intelligence/evaluate`, `POST /api/paper/monitor`,
+`POST /api/paper/positions/:positionId/close` and `POST /api/control/kill-switch`. It is
+fail-closed: with no `TRYN_CONTROL_TOKEN` configured the route answers `503 control_disabled`, and
+with one configured a missing or wrong `x-tryn-control-token` header answers `401 unauthorized`
+and is journaled without the presented value. The comparison is constant-time and refuses a
+length mismatch before comparing. The gate runs before body validation and before the evaluate
+rate/concurrency guard, so an anonymous caller cannot probe the accepted limits or consume a
+bounded-resource window. Read-only routes remain public for the frontend, and
+`GET /api/intelligence/status` publishes the header name, the protected route list and
+`failClosed: true` — never the credential. This is a single shared credential by design; Phase 4
+adds per-operator identity and scoping on top of the same gate.
 
 `POST /api/intelligence/evaluate` is guarded in order: the requested `limit` must be an integer
 inside `[1, TRYN_API_EVALUATE_MAX_CANDIDATES]` (`400 invalid_limit`, never clamped); a queue-free
@@ -214,6 +229,6 @@ rather than a fleet.
 
 ## Safety and deliberate exclusions
 
-`LIVE` remains rejected by the system-mode validator, and Phase 3 adds no route, provider or configuration path that can enable it. Phase 3 does not add wallet handling, private-key signing, transaction broadcasting, Jupiter/Jito execution, real order placement, live positions, Telegram control, or an autonomous scheduler. The scheduler, authorization boundary and frontend integration belong to Phase 4.
+`LIVE` remains rejected by the system-mode validator, and Phase 3 adds no route, provider or configuration path that can enable it. Phase 3 does not add wallet handling, private-key signing, transaction broadcasting, Jupiter/Jito execution, real order placement, live positions, Telegram control, or an autonomous scheduler. The fail-closed operator gate covers the state-changing surface but carries no per-operator identity; the scheduler, per-operator authorization and frontend integration belong to Phase 4.
 
 Tests use mocked provider responses and injected `fetch` implementations. Running the complete suite requires no API keys, opens no sockets and makes no live market or model requests.

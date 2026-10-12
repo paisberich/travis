@@ -5,6 +5,9 @@ const request = require('supertest');
 const { createConfig } = require('../backend/config');
 const { initializeDatabase } = require('../backend/db');
 const { createApp } = require('../backend/app');
+// Every state-changing route is behind the fail-closed operator gate, so the app under test must
+// carry the operator token and each mutating request must send it.
+const { operatorConfig, withOperator } = require('./helpers/operator');
 const {
   createIntelligencePipeline,
   createPositionManager,
@@ -128,12 +131,12 @@ function observationFor(tokenAddress, priceUsd, at, liquidityUsd = null) {
 function clockedPipeline({ db, candidates = [makeCandidate()], configOverrides = {}, extra = {} } = {}) {
   let clock = Date.now();
   const scanState = { candidates };
-  const config = createConfig({
+  const config = createConfig(operatorConfig({
     TRYN_SYSTEM_MODE: 'PAPER',
     TRYN_LOG_LEVEL: 'error',
     TRYN_PAPER_PRICE_MAX_AGE_MS: '3600000',
     ...configOverrides
-  });
+  }));
   const pipeline = createIntelligencePipeline({
     config,
     db,
@@ -292,7 +295,7 @@ test('M-9: the exit-depth policy is enforced end to end on the paper close route
 
     // A trusted price with no pool depth is not enough under this policy.
     pipeline.priceSource.recordObservation({ tokenAddress: TOKEN_ADDRESS, priceUsd: 2, observedAt: iso(500), source: 'thin_feed' });
-    const refused = await request(app).post(`/api/paper/positions/${positionId}/close`).send({ reason: 'policy' });
+    const refused = await withOperator(request(app).post(`/api/paper/positions/${positionId}/close`)).send({ reason: 'policy' });
     assert.equal(refused.status, 409);
     assert.equal(refused.body.error, 'exit_liquidity_unavailable');
     assert.equal(pipeline.positions.getPosition(positionId).status, 'open');
@@ -305,7 +308,7 @@ test('M-9: the exit-depth policy is enforced end to end on the paper close route
       observedAt: iso(600),
       source: 'deep_feed'
     });
-    const allowed = await request(app).post(`/api/paper/positions/${positionId}/close`).send({ reason: 'policy' });
+    const allowed = await withOperator(request(app).post(`/api/paper/positions/${positionId}/close`)).send({ reason: 'policy' });
     assert.equal(allowed.status, 200);
     assert.equal(allowed.body.fill.depth, 'known');
     assert.equal(allowed.body.closed, true);
@@ -655,7 +658,7 @@ test('L-13: an out-of-range candidate count is rejected predictably instead of c
     assert.equal(config.api.evaluateMaxCandidates, 20);
 
     for (const limit of [0, -1, 21, 100, 2.5, 'abc', [], 1_000]) {
-      const response = await request(app).post('/api/intelligence/evaluate').send({ limit });
+      const response = await withOperator(request(app).post('/api/intelligence/evaluate')).send({ limit });
       assert.equal(response.status, 400, `limit=${JSON.stringify(limit)} was not rejected`);
       assert.equal(response.body.error, 'invalid_limit');
       assert.deepEqual(response.body.allowed, { min: 1, max: 20 });
@@ -669,7 +672,7 @@ test('L-13: an out-of-range candidate count is rejected predictably instead of c
       makeCandidate({ tokenAddress: 'So11111111111111111111111111111111111111113' }),
       makeCandidate({ tokenAddress: 'So11111111111111111111111111111111111111114' })
     ]);
-    const fallback = await request(app).post('/api/intelligence/evaluate').send({});
+    const fallback = await withOperator(request(app).post('/api/intelligence/evaluate')).send({});
     assert.equal(fallback.status, 200);
     assert.equal(fallback.body.evaluatedCount, 3);
   });
@@ -692,10 +695,10 @@ test('L-13: a concurrent evaluate request is refused without queueing', async ()
     const guard = createRequestGuard({ minIntervalMs: 0, maxConcurrent: 1 });
     const { app } = evaluateApp({ db, extra: { provider: blockingProvider }, guard });
 
-    const inFlight = request(app).post('/api/intelligence/evaluate').send({ limit: 1 }).then((response) => response);
+    const inFlight = withOperator(request(app).post('/api/intelligence/evaluate')).send({ limit: 1 }).then((response) => response);
     await waitFor(() => guard.getState().inFlight === 1, 'the first request to occupy the guard');
 
-    const concurrent = await request(app).post('/api/intelligence/evaluate').send({ limit: 1 });
+    const concurrent = await withOperator(request(app).post('/api/intelligence/evaluate')).send({ limit: 1 });
     assert.equal(concurrent.status, 429);
     assert.equal(concurrent.body.error, 'concurrency_limited');
     assert.equal(concurrent.body.liveTradingEnabled, false);
@@ -715,10 +718,10 @@ test('L-13: repeated evaluate requests are rate limited with a machine-readable 
     const guard = createRequestGuard({ minIntervalMs: 5_000, maxConcurrent: 1, now: () => clock });
     const { app } = evaluateApp({ db, guard });
 
-    const first = await request(app).post('/api/intelligence/evaluate').send({ limit: 1 });
+    const first = await withOperator(request(app).post('/api/intelligence/evaluate')).send({ limit: 1 });
     assert.equal(first.status, 200);
 
-    const blocked = await request(app).post('/api/intelligence/evaluate').send({ limit: 1 });
+    const blocked = await withOperator(request(app).post('/api/intelligence/evaluate')).send({ limit: 1 });
     assert.equal(blocked.status, 429);
     assert.equal(blocked.body.error, 'rate_limited');
     assert.equal(blocked.body.retryAfterMs, 5_000);
@@ -726,7 +729,7 @@ test('L-13: repeated evaluate requests are rate limited with a machine-readable 
 
     // Forward the injected clock past the interval and the endpoint serves the request again.
     clock += 5_000;
-    const allowed = await request(app).post('/api/intelligence/evaluate').send({ limit: 1 });
+    const allowed = await withOperator(request(app).post('/api/intelligence/evaluate')).send({ limit: 1 });
     assert.equal(allowed.status, 200);
   });
 });
@@ -745,12 +748,12 @@ test('L-13: an over-budget request returns a machine-readable timeout with a par
       return current;
     };
     let scansTriggered = 0;
-    const config = createConfig({
+    const config = createConfig(operatorConfig({
       TRYN_SYSTEM_MODE: 'PAPER',
       TRYN_LOG_LEVEL: 'error',
       TRYN_API_EVALUATE_BUDGET_MS: '10',
       TRYN_PAPER_PRICE_MAX_AGE_MS: '3600000'
-    });
+    }));
     assert.equal(config.api.evaluateBudgetMs, 10);
 
     const pipeline = createIntelligencePipeline({
@@ -764,7 +767,7 @@ test('L-13: an over-budget request returns a machine-readable timeout with a par
     });
     const app = createApp({ ...config, db, intelligencePipeline: pipeline });
 
-    const response = await request(app).post('/api/intelligence/evaluate').send({ limit: 3 });
+    const response = await withOperator(request(app).post('/api/intelligence/evaluate')).send({ limit: 3 });
     assert.equal(response.status, 504);
     assert.equal(response.body.error, 'evaluate_timeout');
     assert.equal(response.body.budgetMs, 10);
@@ -775,12 +778,12 @@ test('L-13: an over-budget request returns a machine-readable timeout with a par
     assert.equal(scansTriggered, 0);
 
     // A zero budget stops after the first candidate instead of reporting a false success.
-    const zeroBudgetConfig = createConfig({
+    const zeroBudgetConfig = createConfig(operatorConfig({
       TRYN_SYSTEM_MODE: 'PAPER',
       TRYN_LOG_LEVEL: 'error',
       TRYN_API_EVALUATE_BUDGET_MS: '0',
       TRYN_PAPER_PRICE_MAX_AGE_MS: '3600000'
-    });
+    }));
     const zeroApp = createApp({
       ...zeroBudgetConfig,
       db,
@@ -791,7 +794,7 @@ test('L-13: an over-budget request returns a machine-readable timeout with a par
         marketIntelligence: { getLatestScan: () => ({ status: 'ok', scannedAt: iso(), candidates }) }
       })
     });
-    const zeroResponse = await request(zeroApp).post('/api/intelligence/evaluate').send({ limit: 3 });
+    const zeroResponse = await withOperator(request(zeroApp).post('/api/intelligence/evaluate')).send({ limit: 3 });
     assert.equal(zeroResponse.status, 504);
     assert.equal(zeroResponse.body.error, 'evaluate_timeout');
     assert.equal(zeroResponse.body.evaluatedCount, 1);

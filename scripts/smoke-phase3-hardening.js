@@ -5,6 +5,10 @@
  * removes the database afterwards. It makes no external network calls (no market provider and no
  * decision provider is contacted) and never enables LIVE mode.
  *
+ * Every state-changing route is operator-gated and fails closed, so the mutating calls below send
+ * the configured test token and the script also proves that an anonymous call is refused without
+ * touching a control route.
+ *
  * Usage: node scripts/smoke-phase3-hardening.js
  */
 const { spawn } = require('node:child_process');
@@ -16,6 +20,8 @@ const PORT = Number(process.env.TRYN_SMOKE_PORT || 4799);
 const DATABASE_PATH = path.join(os.tmpdir(), `tryn-smoke-${process.pid}.db`);
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 const CONTROL_KEY = ['TRYN', 'CONTROL', 'TOKEN'].join('_');
+const CONTROL_HEADER = ['x-tryn', 'control-token'].join('-');
+const OPERATOR_VALUE = 'smoke-operator-value';
 
 for (const suffix of ['', '-wal', '-shm']) {
   try { fs.unlinkSync(`${DATABASE_PATH}${suffix}`); } catch { /* nothing to remove */ }
@@ -31,7 +37,7 @@ const server = spawn(process.execPath, [path.join(__dirname, '..', 'backend', 'i
     TRYN_API_PORT: String(PORT),
     TRYN_API_EVALUATE_MIN_INTERVAL_MS: '0',
     DATABASE_URL: DATABASE_PATH,
-    [CONTROL_KEY]: 'smoke-operator-value'
+    [CONTROL_KEY]: OPERATOR_VALUE
   },
   stdio: ['ignore', 'pipe', 'pipe']
 });
@@ -40,10 +46,13 @@ let serverOutput = '';
 server.stdout.on('data', (chunk) => { serverOutput += chunk.toString(); });
 server.stderr.on('data', (chunk) => { serverOutput += chunk.toString(); });
 
-async function call(method, routePath, body = null) {
+async function call(method, routePath, body = null, { operator = false } = {}) {
+  const headers = {};
+  if (body) headers['content-type'] = 'application/json';
+  if (operator) headers[CONTROL_HEADER] = OPERATOR_VALUE;
   const response = await fetch(`${BASE_URL}${routePath}`, {
     method,
-    headers: body ? { 'content-type': 'application/json' } : {},
+    headers,
     body: body ? JSON.stringify(body) : undefined
   });
   let payload = null;
@@ -87,31 +96,51 @@ function check(label, passed, detail = '') {
       && intelligence.body.exitExecution.requireExitLiquidity === false
       && intelligence.body.outcomeMetrics.net === 'netReturnPct'
       && intelligence.body.requestProtection.evaluateMaxCandidates === 20
-      && intelligence.body.account.cashUsd === 1000);
+      && intelligence.body.account.cashUsd === 1000
+      && intelligence.body.operatorControl.enabled === true
+      && intelligence.body.operatorControl.header === CONTROL_HEADER
+      && intelligence.body.operatorControl.failClosed === true);
 
-    const zeroLimit = await call('POST', '/api/intelligence/evaluate', { limit: 0 });
+    // The state-changing surface must refuse an anonymous caller before it validates anything.
+    const anonymousEvaluate = await call('POST', '/api/intelligence/evaluate', { limit: 1 });
+    check('evaluate requires the operator credential', anonymousEvaluate.status === 401
+      && anonymousEvaluate.body.error === 'unauthorized'
+      && anonymousEvaluate.body.liveTradingEnabled === false);
+
+    const anonymousScan = await call('POST', '/api/scan');
+    check('scan requires the operator credential without contacting a provider', anonymousScan.status === 401
+      && anonymousScan.body.error === 'unauthorized');
+
+    const anonymousMonitor = await call('POST', '/api/paper/monitor', { limit: 1 });
+    check('monitor requires the operator credential', anonymousMonitor.status === 401
+      && anonymousMonitor.body.error === 'unauthorized');
+
+    const zeroLimit = await call('POST', '/api/intelligence/evaluate', { limit: 0 }, { operator: true });
     check('evaluate rejects limit=0 with invalid_limit', zeroLimit.status === 400 && zeroLimit.body.error === 'invalid_limit');
 
-    const bigLimit = await call('POST', '/api/intelligence/evaluate', { limit: 21 });
+    const bigLimit = await call('POST', '/api/intelligence/evaluate', { limit: 21 }, { operator: true });
     check('evaluate rejects limit=21 with invalid_limit', bigLimit.status === 400 && bigLimit.body.error === 'invalid_limit');
 
-    const noScan = await call('POST', '/api/intelligence/evaluate', { limit: 1 });
+    const noScan = await call('POST', '/api/intelligence/evaluate', { limit: 1 }, { operator: true });
     check('evaluate without a completed scan is a 409', noScan.status === 409 && noScan.body.error === 'scan_not_run');
 
-    const monitor = await call('POST', '/api/paper/monitor', { limit: 3 });
+    const monitor = await call('POST', '/api/paper/monitor', { limit: 3 }, { operator: true });
     check('monitor cycle responds and is not live', monitor.status === 200 && monitor.body.liveTradingEnabled === false);
 
-    const badMonitor = await call('POST', '/api/paper/monitor', { limit: 0 });
+    const badMonitor = await call('POST', '/api/paper/monitor', { limit: 0 }, { operator: true });
     check('monitor rejects limit=0 with invalid_limit', badMonitor.status === 400 && badMonitor.body.error === 'invalid_limit');
 
     const killSwitch = await call('POST', '/api/control/kill-switch', { engaged: true });
     check('kill switch requires the operator credential', killSwitch.status === 401 && killSwitch.body.error === 'unauthorized');
 
-    const close = await call('POST', '/api/paper/positions/1/close', {});
+    const close = await call('POST', '/api/paper/positions/1/close', {}, { operator: true });
     check('closing a missing position is a 404', close.status === 404 && close.body.error === 'position_not_found');
 
     const journal = await call('GET', '/api/paper/journal');
     check('journal responds with entries', journal.status === 200 && Array.isArray(journal.body.entries));
+
+    const refused = JSON.stringify(journal.body.entries);
+    check('the operator credential is never written to the journal', !refused.includes(OPERATOR_VALUE));
 
     const unknown = await call('GET', '/api/nope');
     check('unknown routes are a 404', unknown.status === 404);

@@ -12,6 +12,22 @@ const PRICE_FAILURE_CODES = new Set([
   'invalid_token_address'
 ]);
 
+/** Header that carries the operator credential on every state-changing route. */
+const OPERATOR_TOKEN_HEADER = 'x-tryn-control-token';
+
+/**
+ * Every route that changes server state, spends an external provider request or moves a paper
+ * position. They all sit behind the operator gate: a read-only surface stays public, a
+ * state-changing one never does. Phase 4 adds per-operator identity on top of this boundary.
+ */
+const OPERATOR_PROTECTED_ROUTES = Object.freeze([
+  'POST /api/scan',
+  'POST /api/intelligence/evaluate',
+  'POST /api/paper/monitor',
+  'POST /api/paper/positions/:positionId/close',
+  'POST /api/control/kill-switch'
+]);
+
 /** Constant-time comparison so a control token cannot be probed by timing. */
 function controlTokenMatches(provided, expected) {
   if (typeof provided !== 'string' || !provided || !expected) return false;
@@ -40,6 +56,68 @@ function createApp(config = {}) {
   app.locals.marketIntelligence = config.marketIntelligence || null;
   app.locals.intelligencePipeline = config.intelligencePipeline || null;
   app.locals.db = config.db || null;
+
+  // Single shared operator credential for this phase. It is read from configuration only, is
+  // never serialized into a response and is never written to the journal.
+  const operatorToken = config.control?.token || config.secrets?.controlToken || '';
+  app.locals.operatorControl = Object.freeze({
+    enabled: Boolean(operatorToken),
+    header: OPERATOR_TOKEN_HEADER,
+    protectedRoutes: OPERATOR_PROTECTED_ROUTES,
+    failClosed: true
+  });
+
+  /**
+   * Fail-closed operator gate for the state-changing surface (audit findings R1/R2).
+   *
+   * - No operator token configured server-side: the route is disabled with `503
+   *   control_disabled`. An unauthenticated destructive surface never exists just because the
+   *   environment is incomplete.
+   * - Token configured but absent or wrong: `401 unauthorized`, recorded in the journal without
+   *   the presented value.
+   * - It runs before body validation and before the evaluate rate/concurrency guard, so an
+   *   anonymous caller can neither probe the limits nor consume a bounded-resource window.
+   */
+  function requireOperator(req, res, next) {
+    if (!operatorToken) {
+      return res.status(503).json({
+        error: 'control_disabled',
+        message: 'State-changing routes are disabled until TRYN_CONTROL_TOKEN is configured server-side.',
+        controlSurface: 'disabled',
+        liveTradingEnabled: false
+      });
+    }
+    if (!controlTokenMatches(req.get(OPERATOR_TOKEN_HEADER), operatorToken)) {
+      auditRejectedControl(req);
+      return res.status(401).json({
+        error: 'unauthorized',
+        message: `A valid operator control token is required in the ${OPERATOR_TOKEN_HEADER} header.`,
+        controlSurface: 'operator_token_required',
+        liveTradingEnabled: false
+      });
+    }
+    return next();
+  }
+
+  /** Records a refused control attempt. The presented token is never part of the record. */
+  function auditRejectedControl(req) {
+    const journal = app.locals.intelligencePipeline?.journal;
+    if (!journal) return;
+    try {
+      journal.append({
+        stage: 'system',
+        summary: `Rejected unauthenticated ${req.method} ${req.path}.`,
+        payload: {
+          outcome: 'unauthorized',
+          method: req.method,
+          path: req.path,
+          controlSurface: app.locals.operatorControl.enabled ? 'operator_token_required' : 'disabled'
+        }
+      });
+    } catch (error) {
+      logger.error({ err: error.message, path: req.path }, 'failed to journal a rejected control request');
+    }
+  }
 
   app.use(express.json());
 
@@ -94,7 +172,13 @@ function createApp(config = {}) {
       intelligence: intelligence ? 'available' : 'not-configured',
       paperTrading: intelligence ? 'paper_only' : 'not-configured',
       monitoring: config.paper?.monitorEnabled === false ? 'disabled' : 'enabled',
-      controlSurface: config.control?.enabled ? 'operator_token_required' : 'disabled',
+      controlSurface: app.locals.operatorControl.enabled ? 'operator_token_required' : 'disabled',
+      operatorControl: {
+        enabled: app.locals.operatorControl.enabled,
+        header: OPERATOR_TOKEN_HEADER,
+        failClosed: true,
+        protectedRoutes: OPERATOR_PROTECTED_ROUTES
+      },
       outcomeCheckpointsMinutes: config.paper?.outcomeCheckpoints || [1, 5, 15, 30, 60]
     });
   });
@@ -109,7 +193,12 @@ function createApp(config = {}) {
   app.get('/api/intelligence/status', (req, res) => {
     const intelligence = app.locals.intelligencePipeline;
     if (!intelligence) return intelligenceUnavailable(res);
-    return res.json({ ...intelligence.getStatus(), liveTradingEnabled: false });
+    return res.json({
+      ...intelligence.getStatus(),
+      // Published so the frontend knows how to authenticate without guessing, and never the value.
+      operatorControl: app.locals.operatorControl,
+      liveTradingEnabled: false
+    });
   });
 
   app.get('/api/intelligence/decisions', (req, res) => {
@@ -131,8 +220,11 @@ function createApp(config = {}) {
    * An over-budget request returns 504 `evaluate_timeout` with the partial result, and an
    * over-limit request returns 429 with a machine-readable code and a retry hint.
    * This endpoint never triggers a market-discovery scan and never queues work.
+   *
+   * The operator gate runs first: an unauthenticated caller is refused before validation, so it
+   * cannot probe the accepted range or occupy the rate/concurrency window.
    */
-  app.post('/api/intelligence/evaluate', async (req, res, next) => {
+  app.post('/api/intelligence/evaluate', requireOperator, async (req, res, next) => {
     const intelligence = app.locals.intelligencePipeline;
     if (!intelligence) return intelligenceUnavailable(res);
 
@@ -243,7 +335,7 @@ function createApp(config = {}) {
    * observations, the latest scan or persisted snapshots, and a missing or stale price
    * returns a machine-readable error instead of closing.
    */
-  app.post('/api/paper/positions/:positionId/close', (req, res, next) => {
+  app.post('/api/paper/positions/:positionId/close', requireOperator, (req, res, next) => {
     const intelligence = app.locals.intelligencePipeline;
     if (!intelligence) return intelligenceUnavailable(res);
     const positionId = Number(req.params.positionId);
@@ -282,7 +374,7 @@ function createApp(config = {}) {
    * Bounded monitoring cycle: marks open paper positions with trusted observations and
    * enforces stop-loss / take-profit. It never starts a market-discovery scan.
    */
-  app.post('/api/paper/monitor', async (req, res, next) => {
+  app.post('/api/paper/monitor', requireOperator, async (req, res, next) => {
     const intelligence = app.locals.intelligencePipeline;
     if (!intelligence) return intelligenceUnavailable(res);
     const rawLimit = req.body?.limit;
@@ -308,27 +400,14 @@ function createApp(config = {}) {
 
   /**
    * Kill-switch control.
-   * Disabled (503) unless an operator token is configured server-side, and it requires that
-   * token on every call. Phase 4 owns the wider authorization boundary for this surface.
+   *
+   * Fail-closed on two levels: it is disabled (503) until an operator token is configured, and
+   * both engaging and releasing require that token, so the emergency stop cannot be operated or
+   * cancelled anonymously. Phase 4 adds per-operator identity on top of this boundary.
    */
-  app.post('/api/control/kill-switch', (req, res, next) => {
+  app.post('/api/control/kill-switch', requireOperator, (req, res, next) => {
     const intelligence = app.locals.intelligencePipeline;
     if (!intelligence) return intelligenceUnavailable(res);
-    const expectedToken = config.control?.token || config.secrets?.controlToken || '';
-    if (!expectedToken) {
-      return res.status(503).json({
-        error: 'control_disabled',
-        message: 'Kill-switch control is disabled until TRYN_CONTROL_TOKEN is configured server-side.',
-        liveTradingEnabled: false
-      });
-    }
-    if (!controlTokenMatches(req.get('x-tryn-control-token'), expectedToken)) {
-      return res.status(401).json({
-        error: 'unauthorized',
-        message: 'A valid operator control token is required.',
-        liveTradingEnabled: false
-      });
-    }
     if (typeof req.body?.engaged !== 'boolean') {
       return res.status(400).json({ error: 'invalid_request', message: 'engaged must be a boolean.', liveTradingEnabled: false });
     }
@@ -356,7 +435,7 @@ function createApp(config = {}) {
     });
   });
 
-  app.post('/api/scan', async (req, res, next) => {
+  app.post('/api/scan', requireOperator, async (req, res, next) => {
     const scanner = app.locals.marketIntelligence;
     if (!scanner) {
       return res.status(503).json({
@@ -449,5 +528,7 @@ function createApp(config = {}) {
 }
 
 module.exports = {
+  OPERATOR_TOKEN_HEADER,
+  OPERATOR_PROTECTED_ROUTES,
   createApp
 };

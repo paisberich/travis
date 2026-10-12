@@ -5,6 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const request = require('supertest');
 
+const { OPERATOR_HEADER, OPERATOR_TOKEN, operatorConfig } = require('./helpers/operator');
 const { createConfig } = require('../backend/config');
 const { initializeDatabase, runMigrations, MIGRATIONS, CURRENT_SCHEMA_VERSION } = require('../backend/db');
 const { createApp } = require('../backend/app');
@@ -108,12 +109,15 @@ function clockedPipeline({ db, candidates, configOverrides = {}, extra = {} }) {
   let clock = Date.now();
   const now = () => clock;
   const scanState = { candidates };
-  const config = createConfig({
+  // State-changing routes require the operator token, so the shared builder supplies one and
+  // every HTTP call against it sends the header. Tests that need the fail-closed path build
+  // their own token-less config instead.
+  const config = createConfig(operatorConfig({
     TRYN_SYSTEM_MODE: 'PAPER',
     TRYN_LOG_LEVEL: 'error',
     TRYN_PAPER_PRICE_MAX_AGE_MS: '3600000',
     ...configOverrides
-  });
+  }));
   const pipeline = createIntelligencePipeline({
     config,
     db,
@@ -144,7 +148,7 @@ test('H-1: the close route ignores a client-supplied exit price', async () => {
     const { pipeline, config } = clockedPipeline({ db, candidates: [makeCandidate()] });
     const app = createApp({ ...config, db, intelligencePipeline: pipeline });
 
-    const evaluate = await request(app).post('/api/intelligence/evaluate').send({ limit: 1 });
+    const evaluate = await request(app).post('/api/intelligence/evaluate').set(OPERATOR_HEADER, OPERATOR_TOKEN).send({ limit: 1 });
     const positionId = evaluate.body.evaluations[0].execution.position.id;
 
     pipeline.priceSource.recordObservation({
@@ -156,6 +160,7 @@ test('H-1: the close route ignores a client-supplied exit price', async () => {
 
     const attack = await request(app)
       .post(`/api/paper/positions/${positionId}/close`)
+      .set(OPERATOR_HEADER, OPERATOR_TOKEN)
       .send({ priceUsd: 1_000_000, reason: 'attack' });
 
     assert.equal(attack.status, 200);
@@ -914,7 +919,7 @@ test('L-10: the outcomes route works without app.locals.db and never returns an 
     const app = createApp({ ...config, intelligencePipeline: pipeline });
     assert.equal(app.locals.db, null);
 
-    const evaluate = await request(app).post('/api/intelligence/evaluate').send({ limit: 1 });
+    const evaluate = await request(app).post('/api/intelligence/evaluate').set(OPERATOR_HEADER, OPERATOR_TOKEN).send({ limit: 1 });
     assert.equal(evaluate.status, 200);
     const positionId = evaluate.body.evaluations[0].execution.position.id;
 
@@ -922,11 +927,17 @@ test('L-10: the outcomes route works without app.locals.db and never returns an 
     assert.equal(outcomes.status, 200);
     assert.deepEqual(outcomes.body.outcomes, []);
 
-    const monitor = await request(app).post('/api/paper/monitor').send({ limit: 5 });
+    const monitor = await request(app).post('/api/paper/monitor').set(OPERATOR_HEADER, OPERATOR_TOKEN).send({ limit: 5 });
     assert.equal(monitor.status, 200);
     assert.equal(monitor.body.liveTradingEnabled, false);
 
-    const bareApp = createApp({ ...config });
+    // Deliberately credential-free: with no pipeline and no operator token every
+    // state-changing route must still answer 503 (never a 500), which is what this asserts.
+    const bareApp = createApp({
+      ...config,
+      control: { token: '', enabled: false },
+      secrets: { ...config.secrets, controlToken: '' }
+    });
     for (const path of ['/api/paper/positions/1/outcomes', '/api/paper/positions']) {
       const response = await request(bareApp).get(path);
       assert.equal(response.status, 503, path);
@@ -942,7 +953,7 @@ test('L-10: closing a position without a trusted price returns 503 with a machin
   await withDatabase(async (db) => {
     const { pipeline, config } = clockedPipeline({ db, candidates: [makeCandidate()] });
     const app = createApp({ ...config, intelligencePipeline: pipeline });
-    const evaluate = await request(app).post('/api/intelligence/evaluate').send({ limit: 1 });
+    const evaluate = await request(app).post('/api/intelligence/evaluate').set(OPERATOR_HEADER, OPERATOR_TOKEN).send({ limit: 1 });
     const positionId = evaluate.body.evaluations[0].execution.position.id;
 
     // Remove every trusted source for this token so the close cannot resolve a price.
@@ -954,7 +965,7 @@ test('L-10: closing a position without a trusted price returns 503 with a machin
         marketIntelligence: { getLatestScan: () => null }
       })
     });
-    const response = await request(isolated).post(`/api/paper/positions/${positionId}/close`).send({ priceUsd: 9_999 });
+    const response = await request(isolated).post(`/api/paper/positions/${positionId}/close`).set(OPERATOR_HEADER, OPERATOR_TOKEN).send({ priceUsd: 9_999 });
     assert.equal(response.status, 503);
     assert.equal(response.body.error, 'price_unavailable');
     assert.equal(response.body.liveTradingEnabled, false);

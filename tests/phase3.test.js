@@ -27,6 +27,7 @@ const {
 } = require('../backend/intelligence');
 const { parseDecisionText } = require('../backend/intelligence/decision-schema');
 const { createHeuristicProvider: heuristicFromProviders } = require('../backend/intelligence/providers');
+const { operatorConfig, withOperator } = require('./helpers/operator');
 
 const TOKEN_ADDRESS = 'So11111111111111111111111111111111111111112';
 const PAIR_ADDRESS = '11111111111111111111111111111111';
@@ -779,7 +780,7 @@ test('phase 3 configuration keeps LIVE disabled and rejects unsafe provider sett
 
 test('paper API exposes simulated data only and enforces bounded, validated requests', async () => {
   await withDatabase(async (db) => {
-    const config = createConfig({ TRYN_SYSTEM_MODE: 'PAPER', TRYN_LOG_LEVEL: 'error' });
+    const config = createConfig(operatorConfig({ TRYN_SYSTEM_MODE: 'PAPER', TRYN_LOG_LEVEL: 'error' }));
     const marketIntelligence = fakeMarketIntelligence([makeCandidate()]);
     const intelligencePipeline = createIntelligencePipeline({ config, db, marketIntelligence });
     const app = createApp({ ...config, db, marketIntelligence, intelligencePipeline });
@@ -795,7 +796,7 @@ test('paper API exposes simulated data only and enforces bounded, validated requ
     assert.equal(intelligenceStatus.body.liveTradingEnabled, false);
     assert.equal(intelligenceStatus.body.paperTradingOnly, true);
 
-    const evaluate = await request(app).post('/api/intelligence/evaluate').send({ limit: 1 });
+    const evaluate = await withOperator(request(app).post('/api/intelligence/evaluate')).send({ limit: 1 });
     assert.equal(evaluate.status, 200);
     assert.equal(evaluate.body.evaluations[0].execution.executed, true);
     const positionId = evaluate.body.evaluations[0].execution.position.id;
@@ -827,8 +828,7 @@ test('paper API exposes simulated data only and enforces bounded, validated requ
       observedAt: new Date(Date.now() + 500).toISOString(),
       source: 'api_test'
     });
-    const closed = await request(app)
-      .post(`/api/paper/positions/${positionId}/close`)
+    const closed = await withOperator(request(app).post(`/api/paper/positions/${positionId}/close`))
       .send({ priceUsd: 1_000_000, reason: 'api_test_close' });
     assert.equal(closed.status, 200);
     assert.equal(closed.body.closed, true);
@@ -839,10 +839,10 @@ test('paper API exposes simulated data only and enforces bounded, validated requ
     assert.equal(closed.body.position.exitPrice, 1.455);
     assert.ok(closed.body.realizedPnlUsd < 20, `client price influenced realized P&L: ${closed.body.realizedPnlUsd}`);
 
-    const closedAgain = await request(app).post(`/api/paper/positions/${positionId}/close`).send({});
+    const closedAgain = await withOperator(request(app).post(`/api/paper/positions/${positionId}/close`)).send({});
     assert.equal(closedAgain.status, 409);
 
-    const badId = await request(app).post('/api/paper/positions/abc/close').send({});
+    const badId = await withOperator(request(app).post('/api/paper/positions/abc/close')).send({});
     assert.equal(badId.status, 400);
     assert.equal((await request(app).get('/api/paper/positions/abc/outcomes')).status, 400);
     assert.equal((await request(app).get('/api/paper/positions/424242/outcomes')).status, 404);
@@ -855,7 +855,7 @@ test('paper API exposes simulated data only and enforces bounded, validated requ
 });
 
 test('paper API degrades safely when the pipeline is not configured', async () => {
-  const config = createConfig({ TRYN_SYSTEM_MODE: 'PAPER', TRYN_LOG_LEVEL: 'error' });
+  const config = createConfig(operatorConfig({ TRYN_SYSTEM_MODE: 'PAPER', TRYN_LOG_LEVEL: 'error' }));
   const app = createApp({ ...config });
 
   for (const endpoint of ['/api/intelligence/status', '/api/intelligence/decisions', '/api/paper/positions', '/api/paper/journal']) {
@@ -864,6 +864,6 @@ test('paper API degrades safely when the pipeline is not configured', async () =
     assert.equal(response.body.error, 'intelligence_unavailable');
   }
 
-  const evaluate = await request(app).post('/api/intelligence/evaluate').send({});
+  const evaluate = await withOperator(request(app).post('/api/intelligence/evaluate')).send({});
   assert.equal(evaluate.status, 503);
 });
