@@ -107,11 +107,17 @@
     try {
       response = await fetchFn(baseUrl() + path, init);
     } catch (error) {
+      // A transport failure gets the module's actionable message for the operator; the low-level
+      // cause is kept as `detail` so it is still diagnosable rather than swallowed.
       return {
         ok: false,
         status: 0,
         data: null,
-        error: { code: 'network_error', message: (error && error.message) || errorMessageFor('network_error') }
+        error: {
+          code: 'network_error',
+          message: errorMessageFor('network_error'),
+          detail: (error && error.message) || null
+        }
       };
     }
 
