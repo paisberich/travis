@@ -18,10 +18,8 @@ TRYN must run on existing user-owned APIs and genuinely free tiers only.
 - A paid tier is never activated automatically, and nothing here upgrades a provider.
 - When a capability is only available on a paid tier, it is listed as **NOT FREE** below and is
   left unimplemented, with a zero-cost alternative noted. The alternative is preferred over
-  spending.
-- The backend must stay fully usable with **no** commercial credential at all: the default decision
-  provider is deterministic and offline, market discovery uses a keyless public API, and operator
-  control uses a locally generated token. No Phase 4 feature requires a paid service.
+  spending.- The backend must stay fully usable with **no** commercial credential at all: the default decision provider is deterministic and offline, market discovery uses a keyless public API, and operator control uses a locally generated token. No Phase 4 feature requires a paid service.
+- Browser authentication adds no dependency and no vendor: operator sessions are stored in the existing SQLite database and generated with `node:crypto`. No paid identity provider, no new package.
 
 ## Operator control (audit findings R1 and R2)
 
@@ -51,9 +49,58 @@ emergency stop is therefore operable by an operator who holds the token, and can
 cancelled by anyone else. `GET /api/intelligence/status` publishes the header name, the protected
 route list and `failClosed: true` — never the token.
 
-A single shared token is the Phase 3 boundary. Phase 4 replaces it with per-operator identity and
-role scoping on top of the same fail-closed gate; until then, treat the token as a high-value
-secret and rotate it if it is ever exposed.
+A single shared token is the boundary, and browser sessions do not replace it: they are a second
+route to the same authority. Per-operator identity and role scoping are still Phase 4 work, so
+treat the token as a high-value secret and rotate it if it is ever exposed.
+
+### Browser session
+
+The credential is a server-side secret and must never reach the browser, so the control panel does
+not hold it. Instead the operator types it once and the server issues a session:
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /api/auth/session` with `{ token }` | Compares the credential in constant time and, on success, sets an `HttpOnly`, `SameSite=Strict` cookie (plus `Secure` over TLS) and returns the CSRF value |
+| `GET /api/auth/session` | Reports whether the caller holds a live session; never returns the session value |
+| `DELETE /api/auth/session` | Ends the session and clears the cookie; revoking a stored session needs the caller's own authority |
+
+- Cookie-authenticated state-changing requests must send the CSRF value in `x-tryn-csrf`; a
+  mismatch is `403 invalid_csrf`. Requests authenticated by the `x-tryn-control-token` header are
+  not cookie-based and need no CSRF value.
+- Only SHA-256 digests of the session and CSRF values are stored, so reading the database cannot
+  replay a live session. Sessions expire (`TRYN_SESSION_TTL_MS`) and expired or revoked rows are
+  pruned.
+- Failed attempts are throttled: `429 too_many_attempts` with a `Retry-After` hint. The throttle is
+  per process and in memory.
+- There is no default password and no fallback credential: a session can only be created from the
+  configured operator token, and no session can exist while that token is unset (`503
+  control_disabled`). Hiding a control in the UI is never an authorization mechanism.
+
+## Operational state (Phase 4 component 1)
+
+The operational state decides whether new work may start. It is persisted in SQLite
+(`system_metadata`, key `operational_state`) by migration `0006-phase4-operational-state`, with an
+append-only audit table `operational_state_events`. A new or unrecorded installation starts **OFF**,
+and the recorded value is restored after a restart. A read that fails or cannot be parsed reports
+OFF with a `stateError`, so the read fails closed.
+
+| Endpoint | Notes |
+|---|---|
+| `GET /api/system/mode` | Public and read-only: `mode` (`ON`/`OFF`/`UNMANAGED`), `operational`, `persisted`, `updatedAt`, `changedBy`, `source`, `reason`, `semantics`, the `authentication` contract, the five most recent `recentChanges`, and always `liveTradingEnabled: false` |
+| `POST /api/system/mode` with `{ mode, reason? }` | Requires operator authority (token header, or session cookie with its CSRF header). `400 invalid_mode` with `allowed: ["ON","OFF"]`, `401 unauthorized`, `403 invalid_csrf`, `503 control_disabled`. Writes the change and its audit row in one transaction |
+
+| Situation | Result |
+|---|---|
+| `POST /api/scan` while OFF | `409 system_off`; no provider request is made |
+| `POST /api/intelligence/evaluate` while OFF | `409 system_off`; no candidate is read, no decision is recorded |
+| New paper entry while OFF | Not possible: discovery and evaluation are the only paths that open a position, and the pipeline refuses the entry as a last line of defence |
+| Already-open paper position while OFF | Left open, untouched and fully accounted for; it is never closed, erased or re-priced. `POST /api/paper/monitor` and the close route stay available so it can still be marked, stopped out or closed at a trusted price |
+| Kill switch or risk gate | Unchanged and independent. Turning the state ON never bypasses either, and an action is still judged by the risk engine alone |
+| `LIVE` mode | Still rejected by the configuration validator; this state is not a path to live execution |
+| No persisted state at all | An instance built without the store reports `UNMANAGED` and is not gated (programmatic/test construction); the server entrypoint always injects it |
+
+Every authorized change records the previous mode, the new mode, actor, source, reason and
+timestamp. No credential, session value or key is ever written to the audit trail.
 
 ## Provider mapping
 
@@ -84,7 +131,7 @@ documented capability without it; nothing except operator control is hard-requir
 |---|---|---|
 | `NODE_ENV` | `development` | `production` sets the production flag. |
 | `TRYN_SYSTEM_MODE` | `PAPER` | `OFF` or `PAPER` only. `LIVE` is rejected at boot — this is deliberate and must not be relaxed. |
-| `TRYN_API_PORT` | `4100` | HTTP listen port. |
+| `TRYN_API_PORT` | `4100` | HTTP listen port. Falls back to the platform-provided `PORT`, then `4100`. |
 | `TRYN_LOG_LEVEL` | `info` | `error` keeps test output quiet. |
 | `TRYN_DEBUG` | `false` | Development debug flag. |
 | `TRYN_STRICT_MODE` | `false` | Production strict flag. |
@@ -185,6 +232,18 @@ documented capability without it; nothing except operator control is hard-requir
 | `TRYN_API_EVALUATE_MAX_CANDIDATES` | `20` | Accepted range of the request `limit`; outside it returns `400 invalid_limit`. |
 
 The guard is per process and in memory, so it bounds a single instance rather than a fleet.
+
+### Operator session and operational state (Phase 4)
+
+| Variable | Default | Notes |
+|---|---|---|
+| `TRYN_SESSION_TTL_MS` | `28800000` (8 hours) | Browser session lifetime. Accepted range 60000 to 30 days. |
+| `TRYN_LOGIN_MAX_ATTEMPTS` | `10` | Failed credential attempts allowed inside the window before `429 too_many_attempts`. Per process and in memory. |
+| `TRYN_LOGIN_ATTEMPT_WINDOW_MS` | `300000` (5 minutes) | Window for the failed-attempt throttle. |
+| `TRYN_SERVE_FRONTEND` | `true` | Serves the TRAVIS SCOTT assets same-origin from the explicit allowlist in `backend/frontend/assets.js`, so the session cookie needs no cross-origin policy. Set `false` when the assets are hosted elsewhere. |
+
+The operational state itself has no variable: it is persisted in the database and changed through
+`POST /api/system/mode`, never through the environment.
 
 ## Adding a new integration
 

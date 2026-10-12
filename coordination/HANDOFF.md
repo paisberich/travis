@@ -148,6 +148,92 @@ Additional Context
 
 `README.md` (operator control boundary), `docs/configuration.md`, `docs/architecture.md`.
 
+Handoff ID: HO-002
+
+* Date: 2026-10-12
+* Task ID: COORD-002 (Phase 4 component 1: persistent backend-controlled ON/OFF; no ID exists in TASKS.md yet)
+* From: Buffy (Freebuff agent)
+* To: project owner / next agent working on Phase 4
+* Status: OPEN
+
+Objective
+
+Replace the frontend's local-only ON/OFF button with a persistent, backend-controlled operational
+state, add a secure browser path to the existing operator authority, and connect the existing home
+page without redesigning it — on a dedicated Phase 4 branch, at zero cost, and without the ability
+to enable live trading.
+
+Work Completed
+
+* Persisted operational state in SQLite (`system_metadata`, key `operational_state`) with an
+  append-only audit table `operational_state_events` in migration `0006-phase4-operational-state`.
+  A new or unrecorded installation starts OFF, the recorded value survives a restart, and an
+  unreadable value reads back as OFF with a `stateError` (fail closed).
+* `GET /api/system/mode` (public, read-only) and `POST /api/system/mode` (operator authority,
+  `400 invalid_mode` / `401 unauthorized` / `403 invalid_csrf` / `503 control_disabled`).
+* OFF blocks new discovery scans and new evaluation cycles (`409 system_off`, plus a pipeline-level
+  block and an entry guard), so no new paper position can be opened. OFF is flatten-only: open paper
+  positions stay open and accounted for, and monitoring/closing them stays available. The risk gate,
+  the kill switch and the LIVE rejection are untouched and independent.
+* Browser session: `POST /api/auth/session` exchanges the operator credential for an `HttpOnly`,
+  `SameSite=Strict` cookie plus a CSRF value echoed in `x-tryn-csrf`; `GET` reports the session and
+  `DELETE` ends it. Only SHA-256 digests are stored, failed logins are throttled, and the credential
+  is never embedded in, sent to or stored by the browser.
+* Same-origin serving of the existing assets from an explicit allowlist, so the session cookie needs
+  no cross-origin policy and `.env`, the database and the backend sources stay unreachable.
+* The home power button renders the backend state, shows a pending state while saving, updates only
+  after the server confirms, keeps the last confirmed state on failure, and reveals an operator-key
+  form on `401`/`403`. Visual design unchanged.
+
+Files Changed
+
+* `backend/system/operational-state.js` (new), `backend/auth/sessions.js` (new),
+  `backend/frontend/assets.js` (new)
+* `backend/db/index.js`, `backend/config/index.js`, `backend/app.js`, `backend/index.js`,
+  `backend/intelligence/index.js`
+* `api-client.js` (new), `home.js`, `index.html`, `style.css`
+* `tests/phase4-operational-state.test.js` (new), `tests/phase4-operator-session.test.js` (new),
+  `scripts/smoke-phase4-state.js` (new), `scripts/smoke-phase3-hardening.js` (extended)
+* `README.md`, `docs/configuration.md`, `docs/architecture.md`, `coordination/HANDOFF.md`
+
+Verification
+
+* Checks performed: `npm test`, `node scripts/smoke-phase3-hardening.js` and
+  `node scripts/smoke-phase4-state.js`.
+* Actual results: recorded by the coordinator in this component's final report; not restated here.
+* Checks not performed: no live provider call, no deployed-environment test, and no LIVE-mode run
+  (prohibited for this task).
+
+Current State
+
+Component 1 is implemented on `feat/phase4-operational-state`, branched from the Phase 3 head
+`d3149c6`. PR #2 stays open, draft and unmerged. The operational state is OFF for a fresh database,
+and in an environment with no configured `TRYN_CONTROL_TOKEN` every state-changing route is disabled,
+so the control panel can read state but not change it.
+
+Blockers
+
+None. `.env.example` still cannot be edited from this environment (the host protects `.env*` files),
+so the new variables are documented in `docs/configuration.md`; the operator adds secrets through
+Settings -> Environment, not to that file.
+
+Required Next Action
+
+Set `TRYN_CONTROL_TOKEN` in the runtime environment and confirm the control panel reads OFF, switches
+to ON with an operator session, and reports a recoverable error when the credential is wrong.
+
+Acceptance Criteria
+
+* The mode survives a restart and every change appears in the audit trail without any credential.
+* An unauthorized caller cannot change the state or start a scan or evaluation.
+* The remaining Phase 4 components (per-operator identity, Telegram, orchestrator) are not started
+  in this branch.
+
+Additional Context
+
+`README.md` (operational state and operator control boundary), `docs/configuration.md` (operational
+state and browser session sections), `docs/architecture.md`.
+
 Do not infer that another agent has received or completed work unless that has been verified.
 
 Resolution Rules

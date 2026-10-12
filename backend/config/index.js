@@ -4,6 +4,11 @@ const { DEFAULT_FILTERS } = require('../market/filters');
 const { DEFAULT_RANKING_WEIGHTS } = require('../market/ranking');
 const { DEFAULT_UNKNOWN_DEPTH_FALLBACK_BPS } = require('../paper/positions');
 const { DEFAULT_MAX_GRACE_MS } = require('../paper/outcomes');
+const {
+  DEFAULT_SESSION_TTL_MS,
+  DEFAULT_MAX_LOGIN_ATTEMPTS,
+  DEFAULT_LOGIN_WINDOW_MS
+} = require('../auth/sessions');
 
 dotenv.config();
 
@@ -70,7 +75,9 @@ function createConfig(overrides = {}) {
 
   return {
     nodeEnv: env.NODE_ENV || 'development',
-    apiPort: Number(env.TRYN_API_PORT || 4100),
+    // TRYN_API_PORT wins; PORT is honoured so a managed host that injects its own port can run
+    // the backend without an extra configuration step.
+    apiPort: Number(env.TRYN_API_PORT || env.PORT || 4100),
     logLevel: env.TRYN_LOG_LEVEL || 'info',
     systemMode,
     databaseUrl,
@@ -193,6 +200,31 @@ function createConfig(overrides = {}) {
       // No control route is enabled until an operator token is configured server-side.
       token: env.TRYN_CONTROL_TOKEN || '',
       enabled: Boolean(env.TRYN_CONTROL_TOKEN)
+    },
+    auth: {
+      // Browser sessions are only a transport for the same operator authority: they can only be
+      // created from TRYN_CONTROL_TOKEN and are never a second credential.
+      sessionTtlMs: numericSetting(env, 'TRYN_SESSION_TTL_MS', DEFAULT_SESSION_TTL_MS, {
+        min: 60_000,
+        max: 30 * 24 * 60 * 60 * 1_000,
+        integer: true
+      }),
+      loginMaxAttempts: numericSetting(env, 'TRYN_LOGIN_MAX_ATTEMPTS', DEFAULT_MAX_LOGIN_ATTEMPTS, {
+        min: 1,
+        max: 1_000,
+        integer: true
+      }),
+      loginAttemptWindowMs: numericSetting(env, 'TRYN_LOGIN_ATTEMPT_WINDOW_MS', DEFAULT_LOGIN_WINDOW_MS, {
+        min: 1_000,
+        max: 60 * 60 * 1_000,
+        integer: true
+      })
+    },
+    frontend: {
+      // The backend serves the existing TRAVIS SCOTT assets same-origin by default, from an
+      // explicit allowlist, so the session cookie works without a cross-origin cookie policy.
+      // Set to false when the assets are hosted elsewhere.
+      serveAssets: env.TRYN_SERVE_FRONTEND !== 'false'
     },
     publicConfig: {
       appName: 'TRYN',

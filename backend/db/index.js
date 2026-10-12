@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const Database = require('better-sqlite3');
 
-const CURRENT_SCHEMA_VERSION = '5';
+const CURRENT_SCHEMA_VERSION = '6';
 
 /**
  * Ordered, additive migrations.
@@ -257,6 +257,37 @@ const MIGRATIONS = [
       (db) => addColumnIfMissing(db, 'paper_position_outcomes', 'net_return_pct', 'REAL'),
       (db) => addColumnIfMissing(db, 'paper_position_outcomes', 'metrics_json', 'TEXT')
     ]
+  },
+  {
+    id: '0006-phase4-operational-state',
+    statements: [
+      // Append-only audit trail for authorized operational-state changes. It records what
+      // changed, who or what changed it and when; credentials are never written here.
+      `CREATE TABLE IF NOT EXISTS operational_state_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        previous_mode TEXT,
+        mode TEXT NOT NULL,
+        actor TEXT,
+        source TEXT,
+        reason TEXT,
+        created_at TEXT NOT NULL
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_operational_state_events_created
+        ON operational_state_events(created_at DESC)`,
+      // Operator browser sessions. Only a SHA-256 digest of the session and CSRF values is
+      // stored, so a database read cannot replay a live session.
+      `CREATE TABLE IF NOT EXISTS operator_sessions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        token_hash TEXT NOT NULL UNIQUE,
+        csrf_hash TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        last_seen_at TEXT,
+        revoked_at TEXT
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_operator_sessions_expires
+        ON operator_sessions(expires_at)`
+    ]
   }
 ];
 
@@ -328,6 +359,14 @@ function runMigrations(db, { migrations = MIGRATIONS, schemaVersion = CURRENT_SC
 
   db.prepare(
     `INSERT OR IGNORE INTO system_metadata (key, value) VALUES ('system_mode', 'PAPER')`
+  ).run();
+
+  // A new installation — and an existing one whose operational state was never recorded — starts
+  // OFF. The scanning and paper workflow must be enabled explicitly by an authorized operator, so
+  // an incomplete environment can never be operational by default. The insert is idempotent, which
+  // is what preserves an operator's recorded state across restarts.
+  db.prepare(
+    `INSERT OR IGNORE INTO system_metadata (key, value) VALUES ('operational_state', 'OFF')`
   ).run();
 
   return { applied: appliedNow, pending: migrations.filter((m) => !applied.has(m.id)).length - appliedNow.length };

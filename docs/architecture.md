@@ -219,6 +219,37 @@ bounded-resource window. Read-only routes remain public for the frontend, and
 `failClosed: true` — never the credential. This is a single shared credential by design; Phase 4
 adds per-operator identity and scoping on top of the same gate.
 
+### Persistent operational state and operator sessions (Phase 4, component 1)
+
+`backend/system/operational-state.js` owns the answer to "is TRYN operational?". The value lives in
+`system_metadata` under `operational_state` and each change appends a row to
+`operational_state_events` (previous mode, new mode, actor, source, reason, timestamp) inside one
+transaction; migration `0006-phase4-operational-state` creates the audit table and the session
+table. Migration seeding is idempotent, so a new or unrecorded installation starts `OFF` while an
+operator's recorded value is restored after a restart. The read path fails closed: an unreadable or
+unparseable value is reported as OFF with a `stateError`.
+
+The state is enforced at three points, so no orchestration path can open new exposure while OFF:
+the route gate on `POST /api/scan` and `POST /api/intelligence/evaluate` (`409 system_off`),
+`evaluateLatestScan` which returns `status: 'blocked'` before reading a candidate, and the entry
+branch of the pipeline, which refuses the simulated buy as a last line of defence. OFF is
+flatten-only: monitoring and the close route stay available so an open position can still be marked,
+stopped out or closed at a trusted price, and nothing is closed, erased or re-priced by the state
+change itself. The state is injected by `startServer()`; a pipeline or app built without it (as the
+tests do) is unmanaged and keeps Phase 3 behaviour.
+
+`backend/auth/sessions.js` is the browser path to the same operator authority. `POST
+/api/auth/session` compares the operator credential in constant time and issues a random session
+value in an `HttpOnly`, `SameSite=Strict` cookie (`Secure` when the request is HTTPS), returning a
+CSRF value the browser echoes in `x-tryn-csrf` on state-changing requests. Only SHA-256 digests of
+the session and CSRF values are stored, so a database read cannot replay a session; expired or
+revoked rows are pruned, and failed attempts are throttled per process. The credential itself never
+reaches the browser and there is no fallback credential: while `TRYN_CONTROL_TOKEN` is unset,
+session creation answers `503 control_disabled`. `backend/frontend/assets.js` serves the existing
+TRAVIS SCOTT pages same-origin from an explicit filename allowlist with no directory serving, so the
+session cookie needs no cross-origin policy and `.env`, the SQLite database, the backend sources
+and package files are never reachable over HTTP.
+
 `POST /api/intelligence/evaluate` is guarded in order: the requested `limit` must be an integer
 inside `[1, TRYN_API_EVALUATE_MAX_CANDIDATES]` (`400 invalid_limit`, never clamped); a queue-free
 in-process guard bounds rate and concurrency (`429 rate_limited` / `429 concurrency_limited` with a
@@ -229,6 +260,6 @@ rather than a fleet.
 
 ## Safety and deliberate exclusions
 
-`LIVE` remains rejected by the system-mode validator, and Phase 3 adds no route, provider or configuration path that can enable it. Phase 3 does not add wallet handling, private-key signing, transaction broadcasting, Jupiter/Jito execution, real order placement, live positions, Telegram control, or an autonomous scheduler. The fail-closed operator gate covers the state-changing surface but carries no per-operator identity; the scheduler, per-operator authorization and frontend integration belong to Phase 4.
+`LIVE` remains rejected by the system-mode validator, and no phase adds a route, provider or configuration path that can enable it. No phase adds wallet handling, private-key signing, transaction broadcasting, Jupiter/Jito execution, real order placement or live positions. Phase 4 component 1 adds the persisted operational state, the browser session boundary and same-origin asset serving; it adds no scheduler and no Telegram integration, and the operational state is not a path to live execution — turning it ON still leaves the risk engine and the kill switch as the authorities. Per-operator identity, scoping and rotation, Telegram and the orchestrator remain Phase 4 work.
 
 Tests use mocked provider responses and injected `fetch` implementations. Running the complete suite requires no API keys, opens no sockets and makes no live market or model requests.

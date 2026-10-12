@@ -9,6 +9,10 @@
  * the configured test token and the script also proves that an anonymous call is refused without
  * touching a control route.
  *
+ * Phase 4 makes the operational state persisted and default OFF, so the script first proves that
+ * default and turns the system ON through `POST /api/system/mode` before exercising the Phase 3
+ * routes, then turns it OFF again and proves that new work is refused.
+ *
  * Usage: node scripts/smoke-phase3-hardening.js
  */
 const { spawn } = require('node:child_process');
@@ -101,6 +105,48 @@ function check(label, passed, detail = '') {
       && intelligence.body.operatorControl.header === CONTROL_HEADER
       && intelligence.body.operatorControl.failClosed === true);
 
+    // Phase 4: a new installation is OFF, and OFF blocks new work before any provider call.
+    const initialState = await call('GET', '/api/system/mode');
+    check('a new installation reports the persisted state OFF', initialState.status === 200
+      && initialState.body.mode === 'OFF'
+      && initialState.body.operational === false
+      && initialState.body.persisted === true
+      && initialState.body.liveTradingEnabled === false);
+
+    const anonymousModeChange = await call('POST', '/api/system/mode', { mode: 'ON' });
+    check('changing the operational state requires the operator credential', anonymousModeChange.status === 401
+      && anonymousModeChange.body.error === 'unauthorized');
+
+    const invalidMode = await call('POST', '/api/system/mode', { mode: 'LIVE' }, { operator: true });
+    check('an unsupported mode is rejected and never enables LIVE', invalidMode.status === 400
+      && invalidMode.body.error === 'invalid_mode'
+      && invalidMode.body.liveTradingEnabled === false);
+
+    const offScan = await call('POST', '/api/scan', null, { operator: true });
+    check('OFF refuses a discovery scan with system_off', offScan.status === 409
+      && offScan.body.error === 'system_off'
+      && offScan.body.liveTradingEnabled === false);
+
+    const offEvaluate = await call('POST', '/api/intelligence/evaluate', { limit: 1 }, { operator: true });
+    check('OFF refuses an evaluation cycle with system_off', offEvaluate.status === 409
+      && offEvaluate.body.error === 'system_off');
+
+    const turnedOn = await call('POST', '/api/system/mode', { mode: 'ON', reason: 'smoke' }, { operator: true });
+    check('an authorized change turns the persisted state ON', turnedOn.status === 200
+      && turnedOn.body.mode === 'ON'
+      && turnedOn.body.previousMode === 'OFF'
+      && turnedOn.body.changed === true
+      && turnedOn.body.source === 'operator_token'
+      && turnedOn.body.liveTradingEnabled === false);
+
+    const modeReadBack = await call('GET', '/api/system/mode');
+    check('the change is readable and audited without the credential', modeReadBack.status === 200
+      && modeReadBack.body.mode === 'ON'
+      && modeReadBack.body.operational === true
+      && Array.isArray(modeReadBack.body.recentChanges)
+      && modeReadBack.body.recentChanges.length === 1
+      && !JSON.stringify(modeReadBack.body).includes(OPERATOR_VALUE));
+
     // The state-changing surface must refuse an anonymous caller before it validates anything.
     const anonymousEvaluate = await call('POST', '/api/intelligence/evaluate', { limit: 1 });
     check('evaluate requires the operator credential', anonymousEvaluate.status === 401
@@ -141,6 +187,16 @@ function check(label, passed, detail = '') {
 
     const refused = JSON.stringify(journal.body.entries);
     check('the operator credential is never written to the journal', !refused.includes(OPERATOR_VALUE));
+
+    // Phase 4: returning to OFF is durable and closes the workflow again.
+    const turnedOff = await call('POST', '/api/system/mode', { mode: 'OFF', reason: 'smoke_done' }, { operator: true });
+    check('the authorized change back to OFF is persisted', turnedOff.status === 200
+      && turnedOff.body.mode === 'OFF'
+      && turnedOff.body.previousMode === 'ON');
+
+    const offAgain = await call('POST', '/api/scan', null, { operator: true });
+    check('OFF refuses new work again without contacting a provider', offAgain.status === 409
+      && offAgain.body.error === 'system_off');
 
     const unknown = await call('GET', '/api/nope');
     check('unknown routes are a 404', unknown.status === 404);

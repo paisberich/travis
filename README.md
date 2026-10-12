@@ -10,6 +10,7 @@ TRYN is the technical backend for the TRAVIS SCOTT product. The existing vanilla
 - Paper execution is simulated only. The system still has no wallet signing, no transaction broadcasting, no real order placement and no live trading.
 - `LIVE` remains rejected by configuration. The default mode is `PAPER`. A system in `OFF` rejects every action.
 - Every route that changes server state requires the operator credential `TRYN_CONTROL_TOKEN`. Without a configured token they are disabled (`503 control_disabled`); with one, a missing or wrong token is `401 unauthorized`. Read-only routes stay public.
+- The scanning and paper-trading workflow is controlled by a persisted operational state (`GET /api/system/mode`, `POST /api/system/mode`). A new installation starts `OFF`; OFF starts no new discovery scan and no new evaluation cycle, so no new paper position can be opened. Already-open paper positions stay open and fully accounted for. It is not the kill switch, and turning it ON never bypasses the risk gate or enables LIVE.
 - Paper exits can only happen at a server-side trusted price. A price supplied by an API caller is ignored, and a missing or stale price fails the close instead of closing at a made-up value.
 - Simulated paper capital is tracked as a local accounting number with a ledger. It is not real money and implies no custody, wallet or settlement.
 - The TRAVIS SCOTT frontend remains unchanged and is not connected to the backend.
@@ -82,6 +83,16 @@ Decisions, risk and paper trading:
 - `GET /api/paper/journal` — append-only journal of features, decisions, risk outcomes, blocked attempts, fills, lifecycles and kill-switch changes.
 - `POST /api/control/kill-switch` — engage or release the kill switch. Both directions require the operator credential. Operator credential required.
 
+System state and operator session:
+
+- `GET /api/system/mode` — public, read-only operational state: the current mode (`ON`, `OFF` or `UNMANAGED`), when and how it last changed, the semantics of that state, the authentication contract and the last five audit entries. It never contains a credential.
+- `POST /api/system/mode` — set the state to `ON` or `OFF` (`{ "mode": "ON" }`). Operator credential required; anything else is `400 invalid_mode` with `allowed: ["ON", "OFF"]`.
+- `POST /api/scan` and `POST /api/intelligence/evaluate` answer `409 system_off` while the state is `OFF`.
+- `GET /api/auth/session` — whether the caller currently holds a live operator session.
+- `POST /api/auth/session` — exchange the operator credential for an `HttpOnly`, `SameSite=Strict` session cookie (plus `Secure` over TLS) and the CSRF value the browser must echo in `x-tryn-csrf`. The credential arrives in the request body and is never stored or echoed.
+- `DELETE /api/auth/session` — end the session and clear the cookie.
+- The backend serves the existing TRAVIS SCOTT assets same-origin from an explicit allowlist (`TRYN_SERVE_FRONTEND=false` disables it), so `.env`, the SQLite database and the backend sources are never reachable over HTTP.
+
 The same functionality is available to later backend phases through `createMarketIntelligence()` in `backend/market` and `createIntelligencePipeline()` in `backend/intelligence`. The scanner coalesces concurrent runs; subsequent calls can create new snapshots when provider data has refreshed.
 
 ### Operator control boundary
@@ -94,7 +105,7 @@ Every state-changing route is behind one operator credential, supplied as `TRYN_
 
 The check runs before body validation and before the evaluate rate/concurrency guard, so an anonymous caller cannot probe the accepted range or occupy a bounded-resource window. `GET /api/intelligence/status` publishes the header name, the protected-route list and `failClosed: true` — never the value. Read-only routes stay public so the frontend can render state without a credential.
 
-This is the Phase 3 boundary: one shared token, no per-operator identity. Phase 4 adds identity and role scoping on top of the same fail-closed gate.
+This is a single shared credential with no per-operator identity, and Phase 4 component 1 adds a browser path to that same authority rather than a second credential. The operator types the credential once into the control panel; the server compares it in constant time and answers with an `HttpOnly`, `SameSite=Strict` session cookie (plus `Secure` over TLS) and a CSRF value that the browser echoes in the `x-tryn-csrf` header on state-changing requests. Only SHA-256 digests of the session and CSRF values are persisted, so reading the database cannot replay a session, and failed logins are throttled with `429 too_many_attempts`. The credential is never sent to, stored by, or embedded in the browser; there is no default password and no fallback credential, and hiding a button is never the authorization mechanism. Per-operator identity and role scoping are still to come.
 
 ## Market-data behavior
 
@@ -128,7 +139,7 @@ Paper trading and pricing:
 - `TRYN_PAPER_POSITION_SIZE_USD` (25), `TRYN_PAPER_SLIPPAGE_BPS` (150 base spread), `TRYN_PAPER_FEE_BPS` (100).
 - `TRYN_PAPER_INITIAL_BALANCE_USD` (1000) seeds the simulated paper account, `TRYN_PAPER_PRICE_MAX_AGE_MS` (120000) is the maximum age of a trusted price, `TRYN_PAPER_MAX_POSITIONS_PER_CYCLE` (10) bounds one monitoring cycle and `TRYN_PAPER_TAKE_PROFIT_TARGET_INDEX` (0) selects which configured target closes a position. `TRYN_PAPER_MONITOR_ENABLED=false` disables monitoring entirely.
 - `TRYN_RISK_MIN_CASH_RESERVE_USD` (0) keeps a floor of simulated cash unused.
-- `TRYN_CONTROL_TOKEN` enables every state-changing route (`/api/scan`, `/api/intelligence/evaluate`, `/api/paper/monitor`, `/api/paper/positions/:id/close`, `/api/control/kill-switch`). Without it they all answer `503 control_disabled`, so no unauthenticated destructive control exists. Generate it locally (for example `openssl rand -hex 32`); it is not a provider credential and costs nothing.
+- `TRYN_CONTROL_TOKEN` enables every state-changing route (`/api/scan`, `/api/intelligence/evaluate`, `/api/paper/monitor`, `/api/paper/positions/:id/close`, `/api/control/kill-switch`, `/api/system/mode`). Without it they all answer `503 control_disabled`, so no unauthenticated destructive control exists, and `/api/auth/session` cannot issue a browser session. Generate it locally (for example `openssl rand -hex 32`); it is not a provider credential and costs nothing.
 
 Exit execution and pool impact:
 
@@ -146,6 +157,17 @@ Outcome checkpoints are fixed at 1, 5, 15, 30 and 60 minutes. A checkpoint witho
 Return semantics are published under explicit names: `grossReturnPct` is the price move from the slippage-inclusive entry fill with fees excluded, `netReturnPct` is the simulated round trip after the exit fee and exit slippage against the fully loaded entry cost, and `returnPct` remains an alias of `grossReturnPct`. `netReturnPct` is reported as `null` with a `netUnavailableReason` when the cost basis, the exit model or the required pool depth is missing — never as zero.
 
 Each checkpoint owns an observation window `[dueAt, windowClosesAt]` with a grace of `min(interval, TRYN_PAPER_OUTCOME_MAX_GRACE_MS)`, so the 1-minute checkpoint accepts an observation at most one minute late rather than the former 30-minute tolerance. Every executable decision (`BUY`/`EXIT`) must carry an `timeframeMinutes` value from `1, 5, 15, 30, 60, 240, 1440`; a missing, malformed, zero, negative or out-of-policy value makes the decision non-executable and the pipeline falls back to `WAIT`.
+
+## Phase 4 operational state (component 1)
+
+The home-page power button is no longer local browser state. `GET /api/system/mode` returns the persisted state and `POST /api/system/mode` changes it. The frontend renders the state the server reports, shows a pending state while saving, updates the displayed state only after the server confirms, keeps the last confirmed state when a request fails, and reveals an operator-key form on `401`/`403`.
+
+- The state is persisted in SQLite (`system_metadata`, key `operational_state`) by migration `0006-phase4-operational-state`. A new or unrecorded installation starts `OFF`, and the recorded value is restored after a restart.
+- ON means only that the scanning and paper-trading workflow may run. OFF prevents new discovery scans and new evaluation cycles, so no new paper position can be opened. OFF does not close, erase or re-price an already-open paper position: open positions stay open and fully accounted for, and monitoring or closing them at a trusted price remains available.
+- OFF is not the kill switch. The risk gate and the kill switch stay independent authorities and are never bypassed by turning the state ON. `LIVE` remains rejected by configuration.
+- Every authorized change appends an audit row to `operational_state_events` with the previous mode, the new mode, actor, source, reason and timestamp. No credential is recorded.
+- If the persisted value cannot be read or parsed, the state reports `OFF` with a `stateError`: the read fails closed.
+- `TRYN_SESSION_TTL_MS` (28800000 = 8 hours, bounds 60000 to 30 days), `TRYN_LOGIN_MAX_ATTEMPTS` (10) and `TRYN_LOGIN_ATTEMPT_WINDOW_MS` (300000) configure the browser session, and `TRYN_SERVE_FRONTEND` (true) controls same-origin asset serving. `TRYN_API_PORT` now falls back to the platform-provided `PORT`, then `4100`.
 
 ## Simulated accounting convention
 
@@ -165,11 +187,14 @@ Paper capital is not real money. There is no wallet, custody or settlement, and 
 - `backend/intelligence` — feature layer, decision schema, decision providers and the paper pipeline.
 - `backend/risk` — independent risk engine, limits and durable risk state (`state-store.js`).
 - `backend/paper` — simulated fills, position lifecycle, trusted price source, monitoring actions, outcome checkpoints, paper account ledger and the trade journal.
+- `backend/system` — persisted operational state with its append-only audit trail (`operational-state.js`).
+- `backend/auth` — server-managed operator sessions with CSRF, TTL and a login throttle (`sessions.js`).
+- `backend/frontend` — explicit asset allowlist for same-origin serving of the TRAVIS SCOTT pages.
 - `backend/db` — SQLite schema initialization (additive migrations).
-- `backend/app.js` — health, status, market, decision, risk and paper API routes.
+- `backend/app.js` — health, status, system-state, session, market, decision, risk and paper API routes.
 - `tests` — deterministic backend, market-intelligence and paper-trading tests.
 - `scripts/smoke-phase3-hardening.js` — boots the API on a temporary SQLite database, exercises the Phase 3 routes and removes the database (`node scripts/smoke-phase3-hardening.js`; makes no external requests).
-- Root HTML, CSS, and browser JavaScript files — preserved TRAVIS SCOTT demo frontend.
+- Root HTML, CSS, and browser JavaScript files — preserved TRAVIS SCOTT frontend; `api-client.js` carries the session/state client used by the home page.
 - `01-foundation.md`–`05-hardening.md` — phase scope documents.
 
 ## Phase 3 hardening sprint (M-9, L-11, L-12, L-13, L-14)
@@ -191,7 +216,11 @@ Paper capital is not real money. There is no wallet, custody or settlement, and 
 - There is still no scheduler: monitoring runs when `POST /api/paper/monitor` is called.
 - Operator control is a single shared credential with no per-operator identity, scoping, rotation or lockout. Anyone holding the token has full control authority; Phase 4 replaces this with real identity.
 - The operator gate, like the evaluate guard, is per process and in memory: it protects one instance, and a refused attempt is journaled only when a pipeline (and therefore a journal) is available.
+- Operator control is still one shared credential, now with a browser session in front of it: there is no per-operator identity, scoping or rotation, and a session carries exactly the same authority as the credential itself.
+- The login throttle and the session cleanup are per process and in memory, so they bound one instance rather than a fleet.
+- An application instance constructed without the persisted state (direct programmatic use, as in the tests) reports `UNMANAGED` and is not operationally gated; the server entrypoint always injects the store.
+- OFF blocks new scans and new evaluation cycles by design while monitoring and closing an already-open paper position stay available, so an open position can still be marked, stopped out or closed at a trusted price while the system is OFF.
 
 ## Phase 4 handoff
 
-Phase 4 consumes the decision, risk, paper position and journal interfaces exposed by `createIntelligencePipeline()`, connects the TRAVIS SCOTT frontend to those read-only endpoints, and extends the existing fail-closed operator boundary with per-operator identity, scoping and rotation plus Telegram and the orchestrator. Phase 4 must keep the risk engine as the decision authority, must not treat market ranking or AI output as an execution instruction, and must not enable LIVE mode.
+Component 1 of Phase 4 (branch `feat/phase4-operational-state`) delivers the persisted operational state, its audit trail, the browser session boundary and same-origin asset serving, with the home power button reflecting the backend state. The rest of Phase 4 consumes the decision, risk, paper position and journal interfaces exposed by `createIntelligencePipeline()`, connects the remaining TRAVIS SCOTT pages to those read-only endpoints, and extends the operator boundary with per-operator identity, scoping and rotation plus Telegram and the orchestrator. Phase 4 must keep the risk engine as the decision authority, must not treat market ranking or AI output as an execution instruction, and must not enable LIVE mode.

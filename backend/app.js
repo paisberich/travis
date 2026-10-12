@@ -4,6 +4,15 @@ const pkg = require('../package.json');
 const { createLogger } = require('./logging/logger');
 const { address } = require('./market/normalize');
 const { createRequestGuard } = require('./intelligence/rate-limit');
+const {
+  SESSION_COOKIE,
+  CSRF_HEADER,
+  serializeSessionCookie,
+  clearSessionCookie,
+  readCookie
+} = require('./auth/sessions');
+const { OPERATIONAL_MODES, normalizeOperationalMode } = require('./system/operational-state');
+const { resolveFrontendAsset } = require('./frontend/assets');
 
 const PRICE_FAILURE_CODES = new Set([
   'price_unavailable',
@@ -60,21 +69,42 @@ function createApp(config = {}) {
   // Single shared operator credential for this phase. It is read from configuration only, is
   // never serialized into a response and is never written to the journal.
   const operatorToken = config.control?.token || config.secrets?.controlToken || '';
+  const sessionManager = config.sessionManager || null;
+  const operationalState = config.operationalState || null;
   app.locals.operatorControl = Object.freeze({
     enabled: Boolean(operatorToken),
     header: OPERATOR_TOKEN_HEADER,
+    csrfHeader: CSRF_HEADER,
+    sessionCookie: SESSION_COOKIE,
+    sessionEndpoint: '/api/auth/session',
     protectedRoutes: OPERATOR_PROTECTED_ROUTES,
     failClosed: true
   });
+  app.locals.sessionManager = sessionManager;
+  app.locals.operationalState = operationalState;
+
+  /** True when the request arrived over TLS, directly or through a trusted proxy. */
+  function isSecureRequest(req) {
+    if (req.secure) return true;
+    const forwarded = req.get('x-forwarded-proto');
+    return typeof forwarded === 'string' && forwarded.split(',')[0].trim().toLowerCase() === 'https';
+  }
 
   /**
-   * Fail-closed operator gate for the state-changing surface (audit findings R1/R2).
+   * Fail-closed operator authority for the state-changing surface (audit findings R1/R2).
    *
-   * - No operator token configured server-side: the route is disabled with `503
-   *   control_disabled`. An unauthenticated destructive surface never exists just because the
-   *   environment is incomplete.
-   * - Token configured but absent or wrong: `401 unauthorized`, recorded in the journal without
-   *   the presented value.
+   * Two server-side proofs are accepted:
+   * - the operator credential in the `x-tryn-control-token` header, for operators, scripts and
+   *   server-to-server callers;
+   * - a live operator session cookie plus its matching CSRF header, for the browser.
+   *
+   * The credential itself is never sent to or stored by the browser: the browser only ever holds
+   * the opaque session cookie, and hiding a control in the UI is never an authorization mechanism.
+   *
+   * - No operator token configured server-side: `503 control_disabled`. An unauthenticated
+   *   destructive surface never exists just because the environment is incomplete.
+   * - Missing or wrong proof: `401 unauthorized` (a mismatched CSRF value is `403 invalid_csrf`),
+   *   recorded in the journal without the presented value.
    * - It runs before body validation and before the evaluate rate/concurrency guard, so an
    *   anonymous caller can neither probe the limits nor consume a bounded-resource window.
    */
@@ -87,28 +117,90 @@ function createApp(config = {}) {
         liveTradingEnabled: false
       });
     }
-    if (!controlTokenMatches(req.get(OPERATOR_TOKEN_HEADER), operatorToken)) {
-      auditRejectedControl(req);
+
+    const presentedToken = req.get(OPERATOR_TOKEN_HEADER);
+    if (presentedToken) {
+      if (!controlTokenMatches(presentedToken, operatorToken)) {
+        auditRejectedControl(req, 'invalid_operator_token');
+        return res.status(401).json({
+          error: 'unauthorized',
+          message: `A valid operator control token is required in the ${OPERATOR_TOKEN_HEADER} header.`,
+          controlSurface: 'operator_token_required',
+          liveTradingEnabled: false
+        });
+      }
+      req.operatorAuthority = { via: 'operator_token' };
+      return next();
+    }
+
+    const sessionCookie = readCookie(req.get('cookie'), SESSION_COOKIE);
+    if (sessionManager && sessionCookie) {
+      const verified = sessionManager.verify(sessionCookie);
+      if (verified.ok) {
+        if (!sessionManager.csrfMatches(verified.session, req.get(CSRF_HEADER))) {
+          auditRejectedControl(req, 'invalid_csrf');
+          return res.status(403).json({
+            error: 'invalid_csrf',
+            message: `A cookie-authenticated control request must send its CSRF value in the ${CSRF_HEADER} header.`,
+            liveTradingEnabled: false
+          });
+        }
+        req.operatorAuthority = { via: 'session', sessionExpiresAt: verified.session.expiresAt };
+        return next();
+      }
+      auditRejectedControl(req, verified.code);
+      res.set('Set-Cookie', clearSessionCookie({ secure: isSecureRequest(req) }));
       return res.status(401).json({
         error: 'unauthorized',
-        message: `A valid operator control token is required in the ${OPERATOR_TOKEN_HEADER} header.`,
+        code: verified.code,
+        message: 'The operator session is missing, expired or revoked. Sign in again.',
         controlSurface: 'operator_token_required',
         liveTradingEnabled: false
       });
     }
-    return next();
+
+    auditRejectedControl(req, 'missing_credentials');
+    return res.status(401).json({
+      error: 'unauthorized',
+      message: `A valid operator credential or session is required (header ${OPERATOR_TOKEN_HEADER}, or a session from /api/auth/session).`,
+      controlSurface: 'operator_token_required',
+      liveTradingEnabled: false
+    });
   }
 
-  /** Records a refused control attempt. The presented token is never part of the record. */
-  function auditRejectedControl(req) {
+  /**
+   * Operational gate: while the persisted state is OFF no new discovery scan and no new
+   * evaluation cycle may start, so no new paper position can be opened. It is applied after input
+   * validation (a malformed request is a malformed request) and before any provider work or
+   * rate-guard lease. An instance built without a persisted state is unmanaged and is not gated
+   * here; the server entrypoint always injects the store.
+   */
+  function systemOff(res) {
+    const state = operationalState ? operationalState.describe() : null;
+    return res.status(409).json({
+      error: 'system_off',
+      message: 'TRYN is not operational. Turn it on through POST /api/system/mode before starting new scans or evaluations. Open paper positions are unaffected.',
+      operationalState: state,
+      liveTradingEnabled: false
+    });
+  }
+
+  function requireOperational(req, res, next) {
+    if (!operationalState || operationalState.isOn()) return next();
+    return systemOff(res);
+  }
+
+  /** Records a refused control attempt. The presented value is never part of the record. */
+  function auditRejectedControl(req, reason = 'unauthorized') {
     const journal = app.locals.intelligencePipeline?.journal;
     if (!journal) return;
     try {
       journal.append({
         stage: 'system',
-        summary: `Rejected unauthenticated ${req.method} ${req.path}.`,
+        summary: `Rejected unauthenticated ${req.method} ${req.path} (${reason}).`,
         payload: {
-          outcome: 'unauthorized',
+          outcome: reason === 'invalid_csrf' ? 'invalid_csrf' : 'unauthorized',
+          reason,
           method: req.method,
           path: req.path,
           controlSurface: app.locals.operatorControl.enabled ? 'operator_token_required' : 'disabled'
@@ -172,6 +264,11 @@ function createApp(config = {}) {
       intelligence: intelligence ? 'available' : 'not-configured',
       paperTrading: intelligence ? 'paper_only' : 'not-configured',
       monitoring: config.paper?.monitorEnabled === false ? 'disabled' : 'enabled',
+      // The persisted operational state is independent of the kill switch and of the system mode:
+      // OFF stops new work, it does not override the risk gate.
+      operational: operationalState ? (operationalState.isOn() ? 'ON' : 'OFF') : 'unmanaged',
+      operationalUpdatedAt: operationalState ? operationalState.get().updatedAt : null,
+      sessions: sessionManager ? 'available' : 'not-configured',
       controlSurface: app.locals.operatorControl.enabled ? 'operator_token_required' : 'disabled',
       operatorControl: {
         enabled: app.locals.operatorControl.enabled,
@@ -222,9 +319,10 @@ function createApp(config = {}) {
    * This endpoint never triggers a market-discovery scan and never queues work.
    *
    * The operator gate runs first: an unauthenticated caller is refused before validation, so it
-   * cannot probe the accepted range or occupy the rate/concurrency window.
+   * cannot probe the accepted range or occupy the rate/concurrency window. The operational gate
+   * runs second: while TRYN is OFF no new evaluation cycle starts at all.
    */
-  app.post('/api/intelligence/evaluate', requireOperator, async (req, res, next) => {
+  app.post('/api/intelligence/evaluate', requireOperator, requireOperational, async (req, res, next) => {
     const intelligence = app.locals.intelligencePipeline;
     if (!intelligence) return intelligenceUnavailable(res);
 
@@ -422,6 +520,175 @@ function createApp(config = {}) {
     }
   });
 
+  /**
+   * Read-only operational state.
+   *
+   * Public because the control panel has to render the real state before any credential exists,
+   * and because the state is not a secret. It never contains the operator credential, a session
+   * value or any provider key.
+   */
+  app.get('/api/system/mode', (req, res) => {
+    res.json({
+      ...(operationalState ? operationalState.describe() : {
+        mode: 'UNMANAGED',
+        operational: null,
+        persisted: false,
+        updatedAt: null,
+        changedBy: null,
+        source: 'unmanaged',
+        reason: null,
+        semantics: 'This instance carries no persisted operational state, so the operational gate does not apply. The server entrypoint always injects the persisted state.',
+        liveTradingEnabled: false,
+        paperTradingOnly: true
+      }),
+      authentication: {
+        required: true,
+        sessionEndpoint: '/api/auth/session',
+        operatorHeader: OPERATOR_TOKEN_HEADER,
+        changeEndpoint: 'POST /api/system/mode'
+      },
+      recentChanges: operationalState ? operationalState.getAuditLog({ limit: 5 }) : []
+    });
+  });
+
+  /**
+   * Changes the persisted operational state to ON or OFF.
+   *
+   * ON only means the scanning and paper-trading workflow may run; the risk engine and the kill
+   * switch remain the authority over every individual action, and LIVE stays rejected by
+   * configuration. The change and its audit record are written in one transaction.
+   */
+  app.post('/api/system/mode', requireOperator, (req, res, next) => {
+    if (!operationalState) {
+      return res.status(503).json({
+        error: 'operational_state_unavailable',
+        message: 'This instance carries no persisted operational state.',
+        liveTradingEnabled: false
+      });
+    }
+
+    const requested = req.body?.mode;
+    const mode = normalizeOperationalMode(requested);
+    if (!mode) {
+      return res.status(400).json({
+        error: 'invalid_mode',
+        message: `mode must be one of ${OPERATIONAL_MODES.join(', ')}.`,
+        allowed: OPERATIONAL_MODES,
+        liveTradingEnabled: false
+      });
+    }
+
+    try {
+      const result = operationalState.set(mode, {
+        actor: 'operator',
+        source: req.operatorAuthority?.via ?? 'unknown',
+        reason: typeof req.body?.reason === 'string' ? req.body.reason : null
+      });
+      return res.json({
+        changed: result.changed,
+        previousMode: result.previousMode,
+        auditId: result.auditId,
+        ...operationalState.describe()
+      });
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  /**
+   * Exchanges the operator credential for a browser session.
+   *
+   * The credential arrives in the request body, is compared in constant time, and is never stored
+   * or echoed. The response carries an opaque session cookie (`HttpOnly`, `SameSite=Strict`, and
+   * `Secure` over TLS) plus the CSRF value the browser must echo on state-changing requests.
+   */
+  app.post('/api/auth/session', (req, res, next) => {
+    if (!sessionManager) {
+      return res.status(503).json({
+        error: 'sessions_unavailable',
+        message: 'Operator sessions are not configured on this instance.',
+        authenticated: false,
+        liveTradingEnabled: false
+      });
+    }
+
+    try {
+      const result = sessionManager.login({ token: typeof req.body?.token === 'string' ? req.body.token : '' });
+      if (!result.ok) {
+        if (result.code === 'too_many_attempts') {
+          res.set('Retry-After', String(Math.max(1, Math.ceil((result.retryAfterMs ?? 0) / 1_000))));
+        }
+        auditRejectedControl(req, result.code);
+        const status = result.code === 'control_disabled' ? 503 : result.code === 'too_many_attempts' ? 429 : 401;
+        return res.status(status).json({
+          error: result.code,
+          message: result.message,
+          authenticated: false,
+          liveTradingEnabled: false
+        });
+      }
+
+      sessionManager.pruneExpired();
+      res.set('Set-Cookie', serializeSessionCookie(result.cookieValue, {
+        maxAgeMs: result.ttlMs,
+        secure: isSecureRequest(req)
+      }));
+      return res.json({
+        authenticated: true,
+        expiresAt: result.expiresAt,
+        csrfToken: result.csrfToken,
+        csrfHeader: CSRF_HEADER,
+        liveTradingEnabled: false
+      });
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  /** Reports whether the caller currently holds a live session. Never returns the session value. */
+  app.get('/api/auth/session', (req, res) => {
+    if (!sessionManager) {
+      return res.json({ authenticated: false, sessionsAvailable: false, liveTradingEnabled: false });
+    }
+    const verified = sessionManager.verify(readCookie(req.get('cookie'), SESSION_COOKIE));
+    if (!verified.ok) {
+      return res.json({ authenticated: false, reason: verified.code, csrfHeader: CSRF_HEADER, liveTradingEnabled: false });
+    }
+    return res.json({
+      authenticated: true,
+      expiresAt: verified.session.expiresAt,
+      csrfHeader: CSRF_HEADER,
+      liveTradingEnabled: false
+    });
+  });
+
+  /**
+   * Ends the caller's session.
+   *
+   * Revoking a stored session requires the caller's own authority: the operator credential, or the
+   * live session cookie together with its CSRF value. An anonymous caller can only clear the cookie
+   * it already holds, which changes no server state.
+   */
+  app.delete('/api/auth/session', (req, res) => {
+    const cookieValue = readCookie(req.get('cookie'), SESSION_COOKIE);
+    let revoked = false;
+
+    if (sessionManager && cookieValue) {
+      const viaToken = Boolean(operatorToken) && controlTokenMatches(req.get(OPERATOR_TOKEN_HEADER), operatorToken);
+      if (viaToken) {
+        revoked = sessionManager.revoke(cookieValue);
+      } else {
+        const verified = sessionManager.verify(cookieValue);
+        if (verified.ok && sessionManager.csrfMatches(verified.session, req.get(CSRF_HEADER))) {
+          revoked = sessionManager.revoke(cookieValue);
+        }
+      }
+    }
+
+    res.set('Set-Cookie', clearSessionCookie({ secure: isSecureRequest(req) }));
+    return res.json({ authenticated: false, revoked, liveTradingEnabled: false });
+  });
+
   app.get('/api/market/status', (req, res) => {
     const service = app.locals.marketIntelligence;
     res.json({
@@ -435,7 +702,8 @@ function createApp(config = {}) {
     });
   });
 
-  app.post('/api/scan', requireOperator, async (req, res, next) => {
+  /** Discovery scans only run while TRYN is operational; OFF refuses before any provider work. */
+  app.post('/api/scan', requireOperator, requireOperational, async (req, res, next) => {
     const scanner = app.locals.marketIntelligence;
     if (!scanner) {
       return res.status(503).json({
@@ -508,10 +776,27 @@ function createApp(config = {}) {
     });
   });
 
+  /**
+   * Same-origin serving of the existing TRAVIS SCOTT assets, from an explicit allowlist.
+   * Registered after the API routes and before the 404 handler, so an API path can never be
+   * shadowed by a file and a file outside the allowlist can never be reached.
+   */
+  if (config.frontend?.serveAssets !== false) {
+    app.use((req, res, next) => {
+      if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+      const asset = resolveFrontendAsset(req.path);
+      if (!asset) return next();
+      res.set('X-Content-Type-Options', 'nosniff');
+      res.type(asset.contentType);
+      if (!asset.cacheable) res.set('Cache-Control', 'no-cache');
+      return res.sendFile(asset.absolute, (error) => (error ? next(error) : undefined));
+    });
+  }
+
   app.use((req, res) => {
     res.status(404).json({
       error: 'not_found',
-      message: 'Route not found in the TRYN Phase 3 backend.',
+      message: 'Route not found in the TRYN backend.',
       path: req.originalUrl
     });
   });

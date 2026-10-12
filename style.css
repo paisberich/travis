@@ -190,6 +190,72 @@ button { font-family: inherit; }
   border-color: var(--on);
 }
 
+.power-btn[aria-busy="true"],
+.power-btn:disabled {
+  color: var(--text-dim);
+  border-color: var(--border);
+  cursor: progress;
+}
+
+.power-btn.is-on[aria-busy="true"],
+.power-btn.is-on:disabled {
+  background: transparent;
+  color: var(--text-dim);
+}
+
+.power-note {
+  margin: 12px 0 0;
+  font-size: 0.6rem;
+  letter-spacing: 0.1em;
+  line-height: 1.5;
+  text-align: center;
+  color: var(--text-faint);
+}
+
+.power-note.is-error { color: var(--text-dim); }
+
+.power-auth {
+  margin-top: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.power-auth[hidden] { display: none; }
+
+.power-auth-label {
+  font-size: 0.58rem;
+  letter-spacing: 0.1em;
+  color: var(--text-dim);
+}
+
+.power-auth-input {
+  width: 100%;
+  padding: 10px 12px;
+  background: transparent;
+  border: 1px solid var(--border-strong);
+  color: var(--text);
+  font-family: var(--font-body);
+  font-size: 0.78rem;
+  letter-spacing: 0.08em;
+}
+
+.power-auth-input:hover { border-color: var(--text-dim); }
+
+.power-auth-submit {
+  padding: 10px 0;
+  background: transparent;
+  border: 1px solid var(--border-strong);
+  color: var(--text);
+  font-size: 0.66rem;
+  letter-spacing: 0.12em;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 160ms ease;
+}
+
+.power-auth-submit:hover { border-color: var(--text-dim); }
+
 /* ============================================================
    SECTION / PANEL — generic building blocks reused everywhere
 ============================================================ */

@@ -20,7 +20,13 @@
       <span class="status-text" id="statusText">OFFLINE</span>
     </div>
     <div class="power-control">
-      <button class="power-btn" id="powerBtn" aria-pressed="false">ON</button>
+      <button class="power-btn" id="powerBtn" aria-pressed="false" aria-busy="false">ON</button>
+      <p class="power-note" id="powerNote" role="status" aria-live="polite">CHECKING SYSTEM STATE…</p>
+      <form class="power-auth" id="powerAuthForm" hidden>
+        <label class="power-auth-label" for="powerAuthToken">OPERATOR KEY</label>
+        <input class="power-auth-input" id="powerAuthToken" name="token" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <button class="power-auth-submit" type="submit">UNLOCK</button>
+      </form>
     </div>
   </header>
 
@@ -68,6 +74,7 @@
 
 <script src="mock-data.js"></script>
 <script src="app.js"></script>
+<script src="api-client.js"></script>
 <script src="home.js"></script>
 </body>
 </html>

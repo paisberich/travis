@@ -69,12 +69,20 @@ function createIntelligencePipeline({
   provider = null,
   priceSource = null,
   account = null,
+  operationalState = null,
   now = Date.now,
   budgetClock = Date.now
 } = {}) {
   if (!db) throw new Error('A database connection is required for the Phase 3 paper pipeline.');
 
   const systemMode = config.systemMode ?? 'PAPER';
+
+  // The persisted operational state (Phase 4) gates new work. It is injected by the server
+  // entrypoint; a pipeline constructed without one is unmanaged and keeps Phase 3 behaviour, so
+  // programmatic and test construction is unchanged. It is deliberately separate from the risk
+  // gate and the kill switch: turning the system ON never bypasses either of them.
+  const operational = operationalState && typeof operationalState.isOn === 'function' ? operationalState : null;
+  const isOperational = () => !operational || operational.isOn();
   const riskLimits = { ...DEFAULT_RISK_LIMITS, ...(config.risk ?? {}) };
   const feeBps = config.paper?.feeBps ?? DEFAULT_FEE_BPS;
   const priceMaxAgeMs = config.paper?.priceMaxAgeMs ?? riskLimits.maxDataAgeMs;
@@ -341,6 +349,12 @@ function createIntelligencePipeline({
     }
 
     if (decision.decision === 'BUY') {
+      // Last line of defence for the one action OFF must never allow: a new paper entry. A caller
+      // that reached this point while the state changed to OFF must not open a position.
+      if (!isOperational()) {
+        result.execution = { executed: false, reason: 'system_off' };
+        return result;
+      }
       const opened = positions.openPosition({
         decision,
         vector,
@@ -410,6 +424,10 @@ function createIntelligencePipeline({
   /**
    * Bounded monitoring cycle: marks open positions with trusted observations, enforces stop-loss
    * and take-profit, records outcome checkpoints and closes at validated prices only.
+   *
+   * Monitoring and closing stay available while the operational state is OFF. OFF stops new work;
+   * it does not freeze already-open positions, so they keep being marked, protected and accounted
+   * for. Nothing here can open a new position.
    *
    * There is no internal timer; a caller (API route now, orchestrator in Phase 4) decides when a
    * cycle runs, and a cycle never exceeds the configured position budget or triggers a new
@@ -544,6 +562,11 @@ function createIntelligencePipeline({
    * `status: 'timeout'` instead of silently reporting success.
    */
   async function evaluateLatestScan({ limit = 3, at = now(), budgetMs = null } = {}) {
+    // An OFF system starts no evaluation cycle at all: no candidate is read, no decision is
+    // recorded and no risk assessment is produced.
+    if (!isOperational()) {
+      return { status: 'blocked', reason: 'system_off', evaluations: [] };
+    }
     if (!marketIntelligence || typeof marketIntelligence.getLatestScan !== 'function') {
       return { status: 'unavailable', reason: 'market_intelligence_not_configured', evaluations: [] };
     }
@@ -630,6 +653,8 @@ function createIntelligencePipeline({
       systemMode,
       liveTradingEnabled: false,
       paperTradingOnly: true,
+      // New work requires ON; the risk gate and the kill switch remain independent authorities.
+      operational: operational ? (operational.isOn() ? 'ON' : 'OFF') : 'unmanaged',
       provider: decisionService.provider,
       killSwitch: risk.isKillSwitchEngaged(),
       killSwitchReason: risk.getKillSwitchReason(),

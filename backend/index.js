@@ -4,20 +4,44 @@ const { initializeDatabase } = require('./db');
 const { createLogger } = require('./logging/logger');
 const { createMarketIntelligence } = require('./market');
 const { createIntelligencePipeline } = require('./intelligence');
+const { createOperationalStateStore } = require('./system/operational-state');
+const { createSessionManager } = require('./auth/sessions');
 
 async function startServer() {
   const config = createConfig();
   const logger = createLogger(config.logLevel);
   const db = await initializeDatabase(config.databaseUrl);
+
+  // Persisted operational state and the operator session store are created here, so every HTTP
+  // route and the pipeline share the same authoritative state.
+  const operationalState = createOperationalStateStore({ db });
+  const sessionManager = createSessionManager({
+    db,
+    operatorToken: config.control.token,
+    ttlMs: config.auth.sessionTtlMs,
+    maxLoginAttempts: config.auth.loginMaxAttempts,
+    loginWindowMs: config.auth.loginAttemptWindowMs
+  });
+  sessionManager.pruneExpired();
+
   const marketIntelligence = createMarketIntelligence({ config, db });
-  const intelligencePipeline = createIntelligencePipeline({ config, db, marketIntelligence });
-  const app = createApp({ ...config, db, marketIntelligence, intelligencePipeline });
+  const intelligencePipeline = createIntelligencePipeline({ config, db, marketIntelligence, operationalState });
+  const app = createApp({
+    ...config,
+    db,
+    marketIntelligence,
+    intelligencePipeline,
+    operationalState,
+    sessionManager
+  });
 
   app.locals.db = db;
   app.locals.logger = logger;
 
   app.listen(config.apiPort, () => {
-    logger.info(`TRYN phase 3 paper pipeline running on http://localhost:${config.apiPort}`);
+    logger.info(
+      `TRYN running on http://0.0.0.0:${config.apiPort} (mode ${config.systemMode}, operational ${operationalState.describe().mode}, paper only, LIVE disabled)`
+    );
   });
 
   return app;
