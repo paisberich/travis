@@ -2,91 +2,338 @@ const fs = require('node:fs');
 const path = require('node:path');
 const Database = require('better-sqlite3');
 
-const migrations = [
-  `CREATE TABLE IF NOT EXISTS system_metadata (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL,
-    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-  )`,
-  `CREATE TABLE IF NOT EXISTS system_events (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    event_type TEXT NOT NULL,
-    severity TEXT NOT NULL DEFAULT 'info',
-    message TEXT NOT NULL,
-    metadata TEXT,
-    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-  )`,
-  `CREATE TABLE IF NOT EXISTS market_snapshots (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    symbol TEXT NOT NULL,
-    network TEXT NOT NULL DEFAULT 'solana',
-    market_cap TEXT,
-    liquidity TEXT,
-    price REAL,
-    delta_pct REAL,
-    source TEXT,
-    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-  )`,
-  `CREATE TABLE IF NOT EXISTS market_intelligence_snapshots (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    token_address TEXT NOT NULL,
-    pair_address TEXT NOT NULL,
-    chain_id TEXT NOT NULL DEFAULT 'solana',
-    captured_at TEXT NOT NULL,
-    source_fetched_at TEXT NOT NULL,
-    source TEXT NOT NULL,
-    price_usd REAL,
-    liquidity_usd REAL,
-    market_cap_usd REAL,
-    fdv_usd REAL,
-    volume_5m_usd REAL,
-    volume_1h_usd REAL,
-    transactions_5m_total INTEGER,
-    data_quality_status TEXT NOT NULL,
-    candidate_json TEXT NOT NULL,
-    UNIQUE(pair_address, source_fetched_at)
-  )`,
-  `CREATE INDEX IF NOT EXISTS idx_market_intelligence_token_captured
-    ON market_intelligence_snapshots(token_address, captured_at DESC)`,
-  `CREATE INDEX IF NOT EXISTS idx_market_intelligence_pair_captured
-    ON market_intelligence_snapshots(pair_address, captured_at DESC)`,
-  `CREATE TABLE IF NOT EXISTS signals (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    symbol TEXT NOT NULL,
-    signal_type TEXT NOT NULL,
-    score REAL,
-    summary TEXT,
-    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-  )`,
-  `CREATE TABLE IF NOT EXISTS paper_trades (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    symbol TEXT NOT NULL,
-    side TEXT NOT NULL,
-    amount REAL,
-    status TEXT NOT NULL DEFAULT 'queued',
-    rationale TEXT,
-    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-  )`,
-  `CREATE TABLE IF NOT EXISTS positions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    symbol TEXT NOT NULL,
-    network TEXT NOT NULL DEFAULT 'solana',
-    status TEXT NOT NULL DEFAULT 'monitoring',
-    entry_price REAL,
-    current_price REAL,
-    size_usd REAL,
-    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-  )`,
-  `CREATE TABLE IF NOT EXISTS audit_logs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    actor TEXT NOT NULL DEFAULT 'system',
-    action TEXT NOT NULL,
-    details TEXT,
-    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-  )`
+const CURRENT_SCHEMA_VERSION = '5';
+
+/**
+ * Ordered, additive migrations.
+ *
+ * Every migration must be safe to re-run: existing installations from Phase 1 and Phase 2
+ * have their tables but no ledger, so replaying earlier ids has to be a no-op. Non-idempotent
+ * statements belong in a new migration id rather than an edit of an applied one.
+ */
+const MIGRATIONS = [
+  {
+    id: '0001-phase1-core',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS system_metadata (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )`,
+      `CREATE TABLE IF NOT EXISTS system_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        event_type TEXT NOT NULL,
+        severity TEXT NOT NULL DEFAULT 'info',
+        message TEXT NOT NULL,
+        metadata TEXT,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )`,
+      `CREATE TABLE IF NOT EXISTS market_snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        symbol TEXT NOT NULL,
+        network TEXT NOT NULL DEFAULT 'solana',
+        market_cap TEXT,
+        liquidity TEXT,
+        price REAL,
+        delta_pct REAL,
+        source TEXT,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )`,
+      `CREATE TABLE IF NOT EXISTS signals (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        symbol TEXT NOT NULL,
+        signal_type TEXT NOT NULL,
+        score REAL,
+        summary TEXT,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )`,
+      `CREATE TABLE IF NOT EXISTS paper_trades (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        symbol TEXT NOT NULL,
+        side TEXT NOT NULL,
+        amount REAL,
+        status TEXT NOT NULL DEFAULT 'queued',
+        rationale TEXT,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )`,
+      `CREATE TABLE IF NOT EXISTS positions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        symbol TEXT NOT NULL,
+        network TEXT NOT NULL DEFAULT 'solana',
+        status TEXT NOT NULL DEFAULT 'monitoring',
+        entry_price REAL,
+        current_price REAL,
+        size_usd REAL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )`,
+      `CREATE TABLE IF NOT EXISTS audit_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        actor TEXT NOT NULL DEFAULT 'system',
+        action TEXT NOT NULL,
+        details TEXT,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )`
+    ]
+  },
+  {
+    id: '0002-phase2-market-intelligence',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS market_intelligence_snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        token_address TEXT NOT NULL,
+        pair_address TEXT NOT NULL,
+        chain_id TEXT NOT NULL DEFAULT 'solana',
+        captured_at TEXT NOT NULL,
+        source_fetched_at TEXT NOT NULL,
+        source TEXT NOT NULL,
+        price_usd REAL,
+        liquidity_usd REAL,
+        market_cap_usd REAL,
+        fdv_usd REAL,
+        volume_5m_usd REAL,
+        volume_1h_usd REAL,
+        transactions_5m_total INTEGER,
+        data_quality_status TEXT NOT NULL,
+        candidate_json TEXT NOT NULL,
+        UNIQUE(pair_address, source_fetched_at)
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_market_intelligence_token_captured
+        ON market_intelligence_snapshots(token_address, captured_at DESC)`,
+      `CREATE INDEX IF NOT EXISTS idx_market_intelligence_pair_captured
+        ON market_intelligence_snapshots(pair_address, captured_at DESC)`
+    ]
+  },
+  {
+    id: '0003-phase3-decision-risk-paper',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS decision_records (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        token_address TEXT,
+        pair_address TEXT,
+        provider TEXT,
+        model TEXT,
+        decision TEXT,
+        confidence REAL,
+        rationale TEXT,
+        payload_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_decision_records_token_created
+        ON decision_records(token_address, created_at DESC)`,
+      `CREATE TABLE IF NOT EXISTS risk_decisions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        token_address TEXT,
+        intent TEXT,
+        allowed INTEGER NOT NULL,
+        executable INTEGER NOT NULL,
+        fail_closed INTEGER NOT NULL,
+        reasons_json TEXT,
+        checks_json TEXT,
+        limits_json TEXT,
+        created_at TEXT NOT NULL
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_risk_decisions_created
+        ON risk_decisions(created_at DESC)`,
+      `CREATE TABLE IF NOT EXISTS paper_positions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        token_address TEXT NOT NULL,
+        pair_address TEXT,
+        symbol TEXT,
+        status TEXT NOT NULL DEFAULT 'open',
+        entry_price REAL NOT NULL,
+        current_price REAL,
+        quantity REAL NOT NULL,
+        size_usd REAL NOT NULL,
+        stop_price REAL,
+        target_prices_json TEXT,
+        entry_fee_usd REAL NOT NULL DEFAULT 0,
+        exit_price REAL,
+        exit_reason TEXT,
+        realized_pnl_usd REAL,
+        unrealized_pnl_usd REAL,
+        ai_decision_json TEXT,
+        risk_decision_json TEXT,
+        features_json TEXT,
+        opened_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        closed_at TEXT
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_paper_positions_status_opened
+        ON paper_positions(status, opened_at DESC)`,
+      `CREATE TABLE IF NOT EXISTS paper_fills (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        position_id INTEGER,
+        token_address TEXT,
+        side TEXT NOT NULL,
+        simulated INTEGER NOT NULL DEFAULT 1,
+        reference_price_usd REAL,
+        price_usd REAL NOT NULL,
+        quantity REAL NOT NULL,
+        notional_usd REAL NOT NULL,
+        fee_usd REAL NOT NULL DEFAULT 0,
+        slippage_bps REAL,
+        slippage_usd REAL,
+        reason TEXT,
+        executed_at TEXT NOT NULL
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_paper_fills_position
+        ON paper_fills(position_id, id ASC)`,
+      `CREATE TABLE IF NOT EXISTS paper_position_outcomes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        position_id INTEGER NOT NULL,
+        checkpoint_minutes INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        price_usd REAL,
+        return_pct REAL,
+        detail TEXT,
+        recorded_at TEXT NOT NULL,
+        UNIQUE(position_id, checkpoint_minutes)
+      )`,
+      `CREATE TABLE IF NOT EXISTS trade_journal (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        stage TEXT NOT NULL,
+        position_id INTEGER,
+        token_address TEXT,
+        summary TEXT,
+        payload_json TEXT,
+        created_at TEXT NOT NULL
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_trade_journal_stage_created
+        ON trade_journal(stage, created_at DESC)`
+    ]
+  },
+  {
+    id: '0004-phase3-remediation',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS market_observations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        token_address TEXT NOT NULL,
+        pair_address TEXT,
+        price_usd REAL NOT NULL,
+        observed_at TEXT NOT NULL,
+        source TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE(token_address, observed_at, source)
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_market_observations_token_observed
+        ON market_observations(token_address, observed_at DESC)`,
+      `CREATE TABLE IF NOT EXISTS paper_account (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        initial_balance_usd REAL NOT NULL,
+        cash_usd REAL NOT NULL,
+        realized_pnl_usd REAL NOT NULL DEFAULT 0,
+        total_fees_usd REAL NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+      )`,
+      `CREATE TABLE IF NOT EXISTS paper_account_entries (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        entry_type TEXT NOT NULL,
+        amount_usd REAL NOT NULL,
+        balance_after_usd REAL NOT NULL,
+        position_id INTEGER,
+        token_address TEXT,
+        detail TEXT,
+        created_at TEXT NOT NULL
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_paper_account_entries_created
+        ON paper_account_entries(created_at DESC)`,
+      `CREATE TABLE IF NOT EXISTS risk_state (
+        key TEXT PRIMARY KEY,
+        value TEXT,
+        updated_at TEXT NOT NULL
+      )`,
+      `CREATE TABLE IF NOT EXISTS risk_signals (
+        token_address TEXT PRIMARY KEY,
+        registered_at TEXT NOT NULL
+      )`
+    ]
+  },
+  {
+    id: '0005-phase3-hardening',
+    statements: [
+      // Pool depth travels with an observation so exits can charge pool impact.
+      (db) => addColumnIfMissing(db, 'market_observations', 'liquidity_usd', 'REAL'),
+      // Outcome rows distinguish gross from net returns and keep the detail of the exit model.
+      (db) => addColumnIfMissing(db, 'paper_position_outcomes', 'net_return_pct', 'REAL'),
+      (db) => addColumnIfMissing(db, 'paper_position_outcomes', 'metrics_json', 'TEXT')
+    ]
+  }
 ];
 
-async function initializeDatabase(databaseUrl = './data/tryn.db') {
+/**
+ * Adds a column only when it is absent.
+ *
+ * SQLite has no `ADD COLUMN IF NOT EXISTS`, and a replayed migration against a database whose
+ * tables already carry the column must be a no-op rather than a hard failure (a database can be
+ * restored from a deployment that never recorded a ledger). Table and column names are internal
+ * constants, never caller input.
+ */
+function addColumnIfMissing(db, table, column, definition) {
+  const existing = db.prepare(`PRAGMA table_info(${table})`).all();
+  if (existing.some((entry) => entry.name === column)) return false;
+  db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  return true;
+}
+
+const MIGRATION_TABLE = `CREATE TABLE IF NOT EXISTS schema_migrations (
+  id TEXT PRIMARY KEY,
+  applied_at TEXT NOT NULL
+)`;
+
+/**
+ * Applies pending migrations in array order, each inside its own transaction.
+ *
+ * A failing migration rolls back completely, aborts the run and leaves the recorded
+ * schema version untouched, so a partially migrated database is never reported as current.
+ */
+function runMigrations(db, { migrations = MIGRATIONS, schemaVersion = CURRENT_SCHEMA_VERSION, now = Date.now } = {}) {
+  if (!db) throw new Error('A database connection is required to run migrations.');
+  if (!Array.isArray(migrations) || migrations.length === 0) {
+    throw new Error('At least one migration is required.');
+  }
+
+  db.exec(MIGRATION_TABLE);
+  const applied = new Set(db.prepare('SELECT id FROM schema_migrations').all().map((row) => row.id));
+  const appliedNow = [];
+
+  for (const migration of migrations) {
+    if (!migration || typeof migration.id !== 'string' || !Array.isArray(migration.statements)) {
+      throw new Error('Each migration must define a string id and a statements array.');
+    }
+    if (applied.has(migration.id)) continue;
+
+    const apply = db.transaction(() => {
+      for (const statement of migration.statements) {
+        // A statement is either SQL text or a function receiving the connection, which is how a
+        // migration stays replay-safe when SQLite has no idempotent ALTER TABLE.
+        if (typeof statement === 'function') statement(db);
+        else db.exec(statement);
+      }
+      db.prepare('INSERT INTO schema_migrations (id, applied_at) VALUES (?, ?)')
+        .run(migration.id, new Date(now()).toISOString());
+    });
+
+    try {
+      apply();
+    } catch (error) {
+      throw new Error(`Migration ${migration.id} failed and was rolled back: ${error.message}`);
+    }
+    appliedNow.push(migration.id);
+  }
+
+  db.prepare(`
+    INSERT INTO system_metadata (key, value) VALUES ('schema_version', @version)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
+  `).run({ version: String(schemaVersion) });
+
+  db.prepare(
+    `INSERT OR IGNORE INTO system_metadata (key, value) VALUES ('system_mode', 'PAPER')`
+  ).run();
+
+  return { applied: appliedNow, pending: migrations.filter((m) => !applied.has(m.id)).length - appliedNow.length };
+}
+
+async function initializeDatabase(databaseUrl = './data/tryn.db', { now = Date.now } = {}) {
   const isMemoryDatabase = databaseUrl === ':memory:';
   const resolvedPath = isMemoryDatabase
     ? databaseUrl
@@ -100,18 +347,7 @@ async function initializeDatabase(databaseUrl = './data/tryn.db') {
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
 
-  for (const migration of migrations) {
-    db.exec(migration);
-  }
-
-  db.prepare(`
-    INSERT INTO system_metadata (key, value) VALUES ('schema_version', '2')
-    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
-  `).run();
-
-  db.prepare(
-    `INSERT OR IGNORE INTO system_metadata (key, value) VALUES ('system_mode', 'PAPER')`
-  ).run();
+  runMigrations(db, { now });
 
   db.all = function all(sql, params = []) {
     return db.prepare(sql).all(params);
@@ -121,6 +357,10 @@ async function initializeDatabase(databaseUrl = './data/tryn.db') {
 }
 
 module.exports = {
-  migrations,
+  CURRENT_SCHEMA_VERSION,
+  addColumnIfMissing,
+  MIGRATIONS,
+  MIGRATION_TABLE,
+  runMigrations,
   initializeDatabase
 };

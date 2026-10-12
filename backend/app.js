@@ -1,7 +1,25 @@
+const crypto = require('node:crypto');
 const express = require('express');
 const pkg = require('../package.json');
 const { createLogger } = require('./logging/logger');
 const { address } = require('./market/normalize');
+const { createRequestGuard } = require('./intelligence/rate-limit');
+
+const PRICE_FAILURE_CODES = new Set([
+  'price_unavailable',
+  'price_validation_unavailable',
+  'invalid_price_observation',
+  'invalid_token_address'
+]);
+
+/** Constant-time comparison so a control token cannot be probed by timing. */
+function controlTokenMatches(provided, expected) {
+  if (typeof provided !== 'string' || !provided || !expected) return false;
+  const providedBuffer = Buffer.from(provided);
+  const expectedBuffer = Buffer.from(expected);
+  if (providedBuffer.length !== expectedBuffer.length) return false;
+  return crypto.timingSafeEqual(providedBuffer, expectedBuffer);
+}
 
 function createApp(config = {}) {
   const app = express();
@@ -9,7 +27,19 @@ function createApp(config = {}) {
 
   app.locals.config = config;
   app.locals.logger = logger;
+  app.locals.evaluateLimits = Object.freeze({
+    minCandidates: 1,
+    maxCandidates: config.api?.evaluateMaxCandidates ?? 20,
+    budgetMs: config.api?.evaluateBudgetMs ?? 15_000
+  });
+  // Bounded, queue-free protection for the one endpoint that calls an external decision provider.
+  app.locals.evaluateGuard = config.evaluateGuard ?? createRequestGuard({
+    minIntervalMs: config.api?.evaluateMinIntervalMs ?? 1_000,
+    maxConcurrent: config.api?.evaluateMaxConcurrent ?? 1
+  });
   app.locals.marketIntelligence = config.marketIntelligence || null;
+  app.locals.intelligencePipeline = config.intelligencePipeline || null;
+  app.locals.db = config.db || null;
 
   app.use(express.json());
 
@@ -22,7 +52,7 @@ function createApp(config = {}) {
     res.json({
       name: 'TRYN',
       frontend: 'TRAVIS SCOTT',
-      phase: 2,
+      phase: 3,
       status: 'bootstrapped',
       mode: config.systemMode || 'PAPER',
       liveTradingEnabled: false
@@ -34,7 +64,7 @@ function createApp(config = {}) {
       status: 'ok',
       name: 'TRYN',
       timestamp: new Date().toISOString(),
-      phase: 2,
+      phase: 3,
       liveTradingEnabled: false
     });
   });
@@ -43,30 +73,280 @@ function createApp(config = {}) {
     res.json({
       name: 'TRYN',
       version: pkg.version,
-      phase: 2,
+      phase: 3,
       frontend: 'TRAVIS SCOTT',
       liveTradingEnabled: false
     });
   });
 
   app.get('/api/status', (req, res) => {
+    const intelligence = app.locals.intelligencePipeline;
     res.json({
       systemMode: config.systemMode || 'PAPER',
       liveTradingEnabled: false,
       frontend: 'TRAVIS SCOTT',
-      phase: 2,
+      phase: 3,
       status: 'safe_mode',
       autonomousMode: false,
       timestamp: new Date().toISOString(),
       database: config.databaseUrl ? 'configured' : 'not-configured',
-      marketIntelligence: config.marketIntelligence ? 'available' : 'not-configured'
+      marketIntelligence: config.marketIntelligence ? 'available' : 'not-configured',
+      intelligence: intelligence ? 'available' : 'not-configured',
+      paperTrading: intelligence ? 'paper_only' : 'not-configured',
+      monitoring: config.paper?.monitorEnabled === false ? 'disabled' : 'enabled',
+      controlSurface: config.control?.enabled ? 'operator_token_required' : 'disabled',
+      outcomeCheckpointsMinutes: config.paper?.outcomeCheckpoints || [1, 5, 15, 30, 60]
     });
+  });
+
+  function intelligenceUnavailable(res) {
+    return res.status(503).json({
+      error: 'intelligence_unavailable',
+      message: 'The Phase 3 decision, risk and paper-trading pipeline is not configured.'
+    });
+  }
+
+  app.get('/api/intelligence/status', (req, res) => {
+    const intelligence = app.locals.intelligencePipeline;
+    if (!intelligence) return intelligenceUnavailable(res);
+    return res.json({ ...intelligence.getStatus(), liveTradingEnabled: false });
+  });
+
+  app.get('/api/intelligence/decisions', (req, res) => {
+    const intelligence = app.locals.intelligencePipeline;
+    if (!intelligence) return intelligenceUnavailable(res);
+    const limit = Number(req.query.limit ?? 20);
+    return res.json({
+      liveTradingEnabled: false,
+      decisions: intelligence.getRecentDecisions({ limit: Number.isFinite(limit) ? limit : 20 }),
+      riskDecisions: intelligence.getRecentRiskDecisions({ limit: Number.isFinite(limit) ? limit : 20 })
+    });
+  });
+
+  /**
+   * Bounded evaluation of the latest completed scan.
+   *
+   * Guards, in order: input validation (an out-of-range candidate count is rejected, never
+   * clamped silently), a queue-free concurrency/rate guard, and a wall-clock request budget.
+   * An over-budget request returns 504 `evaluate_timeout` with the partial result, and an
+   * over-limit request returns 429 with a machine-readable code and a retry hint.
+   * This endpoint never triggers a market-discovery scan and never queues work.
+   */
+  app.post('/api/intelligence/evaluate', async (req, res, next) => {
+    const intelligence = app.locals.intelligencePipeline;
+    if (!intelligence) return intelligenceUnavailable(res);
+
+    const limits = app.locals.evaluateLimits;
+    const rawLimit = req.body?.limit;
+    let limit = Math.min(3, limits.maxCandidates);
+    if (rawLimit !== undefined && rawLimit !== null) {
+      const parsed = Number(rawLimit);
+      if (!Number.isInteger(parsed) || parsed < limits.minCandidates || parsed > limits.maxCandidates) {
+        return res.status(400).json({
+          error: 'invalid_limit',
+          message: `limit must be an integer between ${limits.minCandidates} and ${limits.maxCandidates}.`,
+          allowed: { min: limits.minCandidates, max: limits.maxCandidates },
+          liveTradingEnabled: false
+        });
+      }
+      limit = parsed;
+    }
+
+    const lease = app.locals.evaluateGuard.acquire();
+    if (!lease.ok) {
+      res.set('Retry-After', String(Math.max(1, Math.ceil(lease.retryAfterMs / 1_000))));
+      return res.status(429).json({
+        error: lease.code,
+        message: lease.code === 'concurrency_limited'
+          ? 'Another evaluation request is already in progress.'
+          : 'Evaluation requests are rate limited.',
+        retryAfterMs: lease.retryAfterMs,
+        liveTradingEnabled: false
+      });
+    }
+
+    try {
+      const result = await intelligence.evaluateLatestScan({ limit, budgetMs: limits.budgetMs });
+      if (result.status === 'timeout') {
+        return res.status(504).json({
+          error: 'evaluate_timeout',
+          message: 'The evaluation request exceeded its time budget and was stopped with a partial result.',
+          budgetMs: result.budgetMs,
+          evaluatedCount: result.evaluatedCount,
+          skippedCount: result.skippedCount,
+          liveTradingEnabled: false,
+          evaluations: result.evaluations
+        });
+      }
+      if (result.status === 'unavailable' || result.status === 'no_scan') {
+        return res.status(409).json({
+          error: result.status === 'no_scan' ? 'scan_not_run' : 'market_intelligence_unavailable',
+          message: result.status === 'no_scan'
+            ? 'Run POST /api/scan before evaluating candidates.'
+            : 'Market intelligence is not configured.',
+          liveTradingEnabled: false
+        });
+      }
+      return res.json(result);
+    } catch (error) {
+      return next(error);
+    } finally {
+      lease.release();
+    }
+  });
+
+  app.get('/api/paper/positions', (req, res) => {
+    const intelligence = app.locals.intelligencePipeline;
+    if (!intelligence) return intelligenceUnavailable(res);
+    const requestedLimit = Number(req.query.limit ?? 50);
+    const limit = Number.isFinite(requestedLimit) ? requestedLimit : 50;
+    return res.json({
+      simulated: true,
+      liveTradingEnabled: false,
+      openPositions: intelligence.positions.getOpenPositions(),
+      recentPositions: intelligence.positions.listPositions({ limit })
+    });
+  });
+
+  app.get('/api/paper/positions/:positionId/outcomes', (req, res) => {
+    const intelligence = app.locals.intelligencePipeline;
+    if (!intelligence) return intelligenceUnavailable(res);
+    const positionId = Number(req.params.positionId);
+    if (!Number.isInteger(positionId) || positionId <= 0) {
+      return res.status(400).json({ error: 'invalid_position_id', message: 'A numeric paper position id is required.' });
+    }
+    const position = intelligence.positions.getPosition(positionId);
+    if (!position) return res.status(404).json({ error: 'position_not_found', message: 'No paper position exists for that id.' });
+    return res.json({
+      positionId,
+      simulated: true,
+      outcomes: intelligence.getOutcomes(positionId)
+    });
+  });
+
+  app.get('/api/paper/journal', (req, res) => {
+    const intelligence = app.locals.intelligencePipeline;
+    if (!intelligence) return intelligenceUnavailable(res);
+    const requestedLimit = Number(req.query.limit ?? 50);
+    const limit = Number.isFinite(requestedLimit) ? requestedLimit : 50;
+    const stage = typeof req.query.stage === 'string' && req.query.stage ? req.query.stage : null;
+    return res.json({
+      simulated: true,
+      liveTradingEnabled: false,
+      entries: intelligence.journal.getRecent({ limit, stage })
+    });
+  });
+
+  /**
+   * Closes a paper position at a server-side trusted price.
+   * Any client-supplied price is ignored: the exit price is resolved from recorded
+   * observations, the latest scan or persisted snapshots, and a missing or stale price
+   * returns a machine-readable error instead of closing.
+   */
+  app.post('/api/paper/positions/:positionId/close', (req, res, next) => {
+    const intelligence = app.locals.intelligencePipeline;
+    if (!intelligence) return intelligenceUnavailable(res);
+    const positionId = Number(req.params.positionId);
+    if (!Number.isInteger(positionId) || positionId <= 0) {
+      return res.status(400).json({ error: 'invalid_position_id', message: 'A numeric paper position id is required.' });
+    }
+
+    try {
+      const result = intelligence.closeAtTrustedPrice(positionId, {
+        reason: typeof req.body?.reason === 'string' && req.body.reason ? req.body.reason : 'manual_paper_close'
+      });
+      if (!result.closed) {
+        if (result.reason === 'position_not_found') {
+          return res.status(404).json({ error: result.reason, message: 'No paper position exists for that id.', simulated: true });
+        }
+        if (result.reason === 'position_not_open') {
+          return res.status(409).json({ error: result.reason, message: 'Only open paper positions can be closed.', simulated: true });
+        }
+        if (PRICE_FAILURE_CODES.has(result.reason)) {
+          return res.status(503).json({
+            error: result.reason,
+            message: 'No trusted server-side price is available for this position.',
+            simulated: true,
+            liveTradingEnabled: false
+          });
+        }
+        return res.status(409).json({ error: result.reason, message: 'The paper position could not be closed at a trusted price.', simulated: true });
+      }
+      return res.json({ simulated: true, liveTradingEnabled: false, ...result });
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  /**
+   * Bounded monitoring cycle: marks open paper positions with trusted observations and
+   * enforces stop-loss / take-profit. It never starts a market-discovery scan.
+   */
+  app.post('/api/paper/monitor', async (req, res, next) => {
+    const intelligence = app.locals.intelligencePipeline;
+    if (!intelligence) return intelligenceUnavailable(res);
+    const rawLimit = req.body?.limit;
+    if (rawLimit !== undefined && rawLimit !== null) {
+      const parsed = Number(rawLimit);
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 100) {
+        return res.status(400).json({
+          error: 'invalid_limit',
+          message: 'limit must be an integer between 1 and 100.',
+          allowed: { min: 1, max: 100 },
+          liveTradingEnabled: false
+        });
+      }
+    }
+    const limit = rawLimit === undefined || rawLimit === null ? null : Number(rawLimit);
+    try {
+      const result = await intelligence.monitorOpenPositions({ limit });
+      return res.json(result);
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  /**
+   * Kill-switch control.
+   * Disabled (503) unless an operator token is configured server-side, and it requires that
+   * token on every call. Phase 4 owns the wider authorization boundary for this surface.
+   */
+  app.post('/api/control/kill-switch', (req, res, next) => {
+    const intelligence = app.locals.intelligencePipeline;
+    if (!intelligence) return intelligenceUnavailable(res);
+    const expectedToken = config.control?.token || config.secrets?.controlToken || '';
+    if (!expectedToken) {
+      return res.status(503).json({
+        error: 'control_disabled',
+        message: 'Kill-switch control is disabled until TRYN_CONTROL_TOKEN is configured server-side.',
+        liveTradingEnabled: false
+      });
+    }
+    if (!controlTokenMatches(req.get('x-tryn-control-token'), expectedToken)) {
+      return res.status(401).json({
+        error: 'unauthorized',
+        message: 'A valid operator control token is required.',
+        liveTradingEnabled: false
+      });
+    }
+    if (typeof req.body?.engaged !== 'boolean') {
+      return res.status(400).json({ error: 'invalid_request', message: 'engaged must be a boolean.', liveTradingEnabled: false });
+    }
+    try {
+      const state = intelligence.setKillSwitch(req.body.engaged, {
+        reason: typeof req.body?.reason === 'string' && req.body.reason ? req.body.reason : null,
+        actor: 'operator'
+      });
+      return res.json({ ...state, liveTradingEnabled: false });
+    } catch (error) {
+      return next(error);
+    }
   });
 
   app.get('/api/market/status', (req, res) => {
     const service = app.locals.marketIntelligence;
     res.json({
-      phase: 2,
+      phase: 3,
       status: service ? 'available' : 'not-configured',
       providers: {
         dexscreener: Boolean(service),
@@ -142,7 +422,7 @@ function createApp(config = {}) {
       res.status(200).json({
         endpoint,
         status: 'placeholder',
-        phase: 2,
+        phase: 3,
         liveTradingEnabled: false,
         message: 'This endpoint is reserved for future TRYN development and is intentionally non-trading.'
       });
@@ -152,7 +432,7 @@ function createApp(config = {}) {
   app.use((req, res) => {
     res.status(404).json({
       error: 'not_found',
-      message: 'Route not found in the TRYN Phase 2 foundation.',
+      message: 'Route not found in the TRYN Phase 3 backend.',
       path: req.originalUrl
     });
   });

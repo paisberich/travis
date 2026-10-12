@@ -2,6 +2,8 @@ const path = require('node:path');
 const dotenv = require('dotenv');
 const { DEFAULT_FILTERS } = require('../market/filters');
 const { DEFAULT_RANKING_WEIGHTS } = require('../market/ranking');
+const { DEFAULT_UNKNOWN_DEPTH_FALLBACK_BPS } = require('../paper/positions');
+const { DEFAULT_MAX_GRACE_MS } = require('../paper/outcomes');
 
 dotenv.config();
 
@@ -29,6 +31,19 @@ function validateSystemMode(mode) {
   }
 
   return normalized;
+}
+
+const DECISION_PROVIDERS = new Set(['heuristic', 'http']);
+
+function decisionProvider(env) {
+  const provider = String(env.TRYN_DECISION_PROVIDER || 'heuristic').trim().toLowerCase();
+  if (!DECISION_PROVIDERS.has(provider)) {
+    throw new Error(`Unsupported TRYN_DECISION_PROVIDER: ${provider}. Expected heuristic or http.`);
+  }
+  if (provider === 'http' && !String(env.TRYN_DECISION_API_URL || '').trim()) {
+    throw new Error('TRYN_DECISION_PROVIDER=http requires TRYN_DECISION_API_URL.');
+  }
+  return provider;
 }
 
 function createConfig(overrides = {}) {
@@ -87,10 +102,102 @@ function createConfig(overrides = {}) {
       snapshotRetentionDays: numericSetting(env, 'TRYN_MARKET_SNAPSHOT_RETENTION_DAYS', 30, { min: 1, max: 3_650, integer: true }),
       rankingWeights
     },
+    risk: {
+      maxPositionSizeUsd: numericSetting(env, 'TRYN_RISK_MAX_POSITION_USD', 50, { min: 1, max: 1_000_000 }),
+      maxPortfolioExposureUsd: numericSetting(env, 'TRYN_RISK_MAX_EXPOSURE_USD', 200, { min: 1, max: 10_000_000 }),
+      maxOpenPositions: numericSetting(env, 'TRYN_RISK_MAX_OPEN_POSITIONS', 3, { min: 0, max: 100, integer: true }),
+      maxDailyLossUsd: numericSetting(env, 'TRYN_RISK_MAX_DAILY_LOSS_USD', 100, { min: 1, max: 10_000_000 }),
+      maxTradeLossUsd: numericSetting(env, 'TRYN_RISK_MAX_TRADE_LOSS_USD', 25, { min: 0.01, max: 1_000_000 }),
+      minLiquidityUsd: numericSetting(env, 'TRYN_RISK_MIN_LIQUIDITY_USD', 50_000, { min: 0, max: 100_000_000 }),
+      maxSlippageBps: numericSetting(env, 'TRYN_RISK_MAX_SLIPPAGE_BPS', 300, { min: 1, max: 10_000, integer: true }),
+      maxDataAgeMs: numericSetting(env, 'TRYN_RISK_MAX_DATA_AGE_MS', 120_000, { min: 1_000, max: 3_600_000, integer: true }),
+      lossCooldownMs: numericSetting(env, 'TRYN_RISK_LOSS_COOLDOWN_MS', 300_000, { min: 0, max: 86_400_000, integer: true }),
+      minConfidence: numericSetting(env, 'TRYN_RISK_MIN_CONFIDENCE', 0.6, { min: 0, max: 1 }),
+      maxAnomalyPenalty: numericSetting(env, 'TRYN_RISK_MAX_ANOMALY_PENALTY', 15, { min: 0, max: 1_000 }),
+      duplicateWindowMs: numericSetting(env, 'TRYN_RISK_DUPLICATE_WINDOW_MS', 300_000, { min: 0, max: 86_400_000, integer: true }),
+      minCashReserveUsd: numericSetting(env, 'TRYN_RISK_MIN_CASH_RESERVE_USD', 0, { min: 0, max: 10_000_000 }),
+      killSwitch: env.TRYN_RISK_KILL_SWITCH === 'true'
+    },
+    decision: {
+      provider: decisionProvider(env),
+      model: env.TRYN_DECISION_MODEL || 'tryn-heuristic-v1',
+      apiUrl: env.TRYN_DECISION_API_URL || '',
+      apiKey: env.TRYN_DECISION_API_KEY || env.GEMINI_API_KEY || '',
+      timeoutMs: numericSetting(env, 'TRYN_DECISION_TIMEOUT_MS', 8_000, { min: 100, max: 120_000, integer: true }),
+      maxRationaleLength: numericSetting(env, 'TRYN_DECISION_MAX_RATIONALE_LENGTH', 500, { min: 40, max: 2_000, integer: true }),
+      heuristic: {
+        minLiquidityUsd: numericSetting(env, 'TRYN_DECISION_MIN_LIQUIDITY_USD', 50_000, { min: 0, max: 100_000_000 }),
+        minVolume1hUsd: numericSetting(env, 'TRYN_DECISION_MIN_VOLUME_1H_USD', 25_000, { min: 0, max: 100_000_000 }),
+        minTransactions5m: numericSetting(env, 'TRYN_DECISION_MIN_TRANSACTIONS_5M', 20, { min: 0, max: 100_000, integer: true }),
+        momentumThresholdPct: numericSetting(env, 'TRYN_DECISION_MOMENTUM_THRESHOLD_PCT', 3, { min: 0, max: 1_000 }),
+        minBuyRatio: numericSetting(env, 'TRYN_DECISION_MIN_BUY_RATIO', 0.55, { min: 0, max: 1 }),
+        stopLossPct: numericSetting(env, 'TRYN_DECISION_STOP_LOSS_PCT', 0.25, { min: 0.01, max: 0.95 }),
+        targetPct: numericSetting(env, 'TRYN_DECISION_TARGET_PCT', 0.5, { min: 0.01, max: 10 }),
+        defaultPositionSizeUsd: numericSetting(env, 'TRYN_PAPER_POSITION_SIZE_USD', 25, { min: 1, max: 1_000_000 }),
+        timeframeMinutes: 15
+      }
+    },
+    paper: {
+      positionSizeUsd: numericSetting(env, 'TRYN_PAPER_POSITION_SIZE_USD', 25, { min: 1, max: 1_000_000 }),
+      slippageBps: numericSetting(env, 'TRYN_PAPER_SLIPPAGE_BPS', 150, { min: 0, max: 10_000, integer: true }),
+      feeBps: numericSetting(env, 'TRYN_PAPER_FEE_BPS', 100, { min: 0, max: 10_000, integer: true }),
+      initialBalanceUsd: numericSetting(env, 'TRYN_PAPER_INITIAL_BALANCE_USD', 1_000, { min: 1, max: 100_000_000 }),
+      priceMaxAgeMs: numericSetting(env, 'TRYN_PAPER_PRICE_MAX_AGE_MS', 120_000, { min: 1_000, max: 3_600_000, integer: true }),
+      monitorEnabled: env.TRYN_PAPER_MONITOR_ENABLED !== 'false',
+      maxPositionsPerCycle: numericSetting(env, 'TRYN_PAPER_MAX_POSITIONS_PER_CYCLE', 10, { min: 1, max: 100, integer: true }),
+      takeProfitTargetIndex: numericSetting(env, 'TRYN_PAPER_TAKE_PROFIT_TARGET_INDEX', 0, { min: 0, max: 4, integer: true }),
+      // Exit legs never assume zero pool impact. When an observation carries no pool depth, this
+      // extra spread is charged on top of the base spread instead of silently using zero.
+      unknownDepthFallbackBps: numericSetting(
+        env,
+        'TRYN_PAPER_UNKNOWN_DEPTH_FALLBACK_BPS',
+        DEFAULT_UNKNOWN_DEPTH_FALLBACK_BPS,
+        { min: 0, max: 10_000, integer: true }
+      ),
+      // When true, an exit without a known pool depth is rejected instead of using the fallback.
+      requireExitLiquidity: env.TRYN_PAPER_REQUIRE_EXIT_LIQUIDITY === 'true',
+      // A checkpoint never accepts an observation this far past its due time.
+      outcomeMaxGraceMs: numericSetting(
+        env,
+        'TRYN_PAPER_OUTCOME_MAX_GRACE_MS',
+        DEFAULT_MAX_GRACE_MS,
+        { min: 1_000, max: 1_800_000, integer: true }
+      ),
+      outcomeCheckpoints: [1, 5, 15, 30, 60]
+    },
+    api: {
+      // Time budget and bounded concurrency/rate protection for POST /api/intelligence/evaluate.
+      // The provider path is sequential and unbounded in duration, so the endpoint must bound it.
+      evaluateBudgetMs: numericSetting(env, 'TRYN_API_EVALUATE_BUDGET_MS', 15_000, {
+        min: 0,
+        max: 120_000,
+        integer: true
+      }),
+      evaluateMinIntervalMs: numericSetting(env, 'TRYN_API_EVALUATE_MIN_INTERVAL_MS', 1_000, {
+        min: 0,
+        max: 600_000,
+        integer: true
+      }),
+      evaluateMaxConcurrent: numericSetting(env, 'TRYN_API_EVALUATE_MAX_CONCURRENT', 1, {
+        min: 1,
+        max: 8,
+        integer: true
+      }),
+      evaluateMaxCandidates: numericSetting(env, 'TRYN_API_EVALUATE_MAX_CANDIDATES', 20, {
+        min: 1,
+        max: 20,
+        integer: true
+      })
+    },
+    control: {
+      // No control route is enabled until an operator token is configured server-side.
+      token: env.TRYN_CONTROL_TOKEN || '',
+      enabled: Boolean(env.TRYN_CONTROL_TOKEN)
+    },
     publicConfig: {
       appName: 'TRYN',
       frontendName: 'TRAVIS SCOTT',
-      phase: 2,
+      phase: 3,
       autonomousMode: false,
       liveTradingEnabled: false
     },
@@ -104,7 +211,8 @@ function createConfig(overrides = {}) {
       jupiterApiUrl: env.JUPITER_API_URL || '',
       walletPublicKey: env.WALLET_PUBLIC_KEY || '',
       twitterApiKey: env.TWITTER_API_KEY || '',
-      twitterApiSecret: env.TWITTER_API_SECRET || ''
+      twitterApiSecret: env.TWITTER_API_SECRET || '',
+      controlToken: env.TRYN_CONTROL_TOKEN || ''
     },
     development: {
       enabled: env.NODE_ENV !== 'production',
@@ -119,7 +227,9 @@ function createConfig(overrides = {}) {
 
 module.exports = {
   VALID_SYSTEM_MODES,
+  DECISION_PROVIDERS,
   numericSetting,
   validateSystemMode,
+  decisionProvider,
   createConfig
 };
