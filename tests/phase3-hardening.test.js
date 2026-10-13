@@ -363,8 +363,12 @@ function outcomeAt({ observations, exitModel = EXIT_MODEL, at = null, openedAt =
 
 test('L-11: returns are published gross and net under explicit names', () => {
   const openedAt = iso(-10 * 60_000);
-  const observation = { priceUsd: 2, liquidityUsd: 120_000, observedAt: iso(-10 * 60_000 + 90_000) };
-  const [oneMinute] = outcomeAt({ observations: [observation] });
+  // Derived from the same `openedAt` the fixture is built on, so two independent clock reads cannot
+  // drift the observation's checkpoint age by a millisecond.
+  const observation = { priceUsd: 2, liquidityUsd: 120_000, observedAt: new Date(Date.parse(openedAt) + 90_000).toISOString() };
+  // `openedAt` is passed explicitly: the helper must measure the checkpoint against the same
+  // timestamp the fixture was built from, not a second reading of the clock.
+  const [oneMinute] = outcomeAt({ observations: [observation], openedAt });
 
   assert.equal(oneMinute.checkpointMinutes, 1);
   assert.equal(oneMinute.status, 'recorded');
@@ -386,7 +390,9 @@ test('L-11: returns are published gross and net under explicit names', () => {
 
 test('L-11: net returns are reported as unavailable, never as zero, without the data to compute them', () => {
   const openedAt = iso(-10 * 60_000);
-  const observation = { priceUsd: 2, liquidityUsd: 120_000, observedAt: iso(-10 * 60_000 + 90_000) };
+  // Derived from the same `openedAt` the fixture is built on, so two independent clock reads cannot
+  // drift the observation's checkpoint age by a millisecond.
+  const observation = { priceUsd: 2, liquidityUsd: 120_000, observedAt: new Date(Date.parse(openedAt) + 90_000).toISOString() };
 
   // No cost basis and no exit model.
   const [withoutBasis] = recordOutcomes({
