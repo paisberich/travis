@@ -888,6 +888,71 @@ button { font-family: inherit; }
 }
 
 /* ============================================================
+   SETTINGS — read-only verified configuration
+============================================================ */
+.settings-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.settings-head .section-label { margin: 0 0 14px; }
+
+.settings-refresh {
+  background: transparent;
+  border: 1px solid var(--border-strong);
+  color: var(--text-dim);
+  font-size: 0.58rem;
+  letter-spacing: 0.1em;
+  font-weight: 500;
+  padding: 5px 10px;
+  cursor: pointer;
+  transition: color 160ms ease, border-color 160ms ease;
+}
+
+.settings-refresh:hover:not(:disabled) { color: var(--text); border-color: var(--text-dim); }
+.settings-refresh:disabled { color: var(--text-faint); border-color: var(--border); cursor: progress; }
+
+.settings-source {
+  font-size: 0.6rem;
+  letter-spacing: 0.08em;
+  color: var(--text-faint);
+  margin: 0 0 12px;
+}
+
+.settings-note {
+  font-size: 0.68rem;
+  letter-spacing: 0.09em;
+  color: var(--text-faint);
+  margin: 0;
+}
+
+.settings-note.is-error { color: var(--text-dim); }
+
+.row-right {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  text-align: right;
+}
+
+.row-note {
+  font-size: 0.56rem;
+  letter-spacing: 0.08em;
+  color: var(--text-faint);
+}
+
+.settings-power-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 18px 16px;
+}
+
+/* ============================================================
    WALLET — read from the backend, never from mock data
 ============================================================ */
 .wallet-head {

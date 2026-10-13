@@ -92,32 +92,11 @@ window.TS_MOCK = {
 
   // ----------------------------------------------------------
   // SETTINGS
+  //
+  // Deliberately absent. The Settings page renders the backend's
+  // verified configuration (read only in this phase) and the persisted
+  // operational ON/OFF state read through `api-client.js`. No mock
+  // slider, notification toggle or reset button exists that could
+  // present a fake, unsavable setting.
   // ----------------------------------------------------------
-  settings: {
-    system: {
-      status: { label: 'SYSTEM STATUS', value: true, onText: 'ONLINE', offText: 'OFFLINE' },
-      automation: { label: 'AUTOMATION', value: true, onText: 'ENABLED', offText: 'DISABLED' },
-      market: { label: 'MARKET', value: 'MEMECOINS' },
-      mode: { label: 'MODE', value: 'AUTONOMOUS' }
-    },
-    risk: {
-      maxPositionSize: { label: 'MAX POSITION SIZE', value: 150, min: 25, max: 500, step: 25, format: (v) => '$' + v },
-      maxDailyLoss: { label: 'MAX DAILY LOSS', value: 100, min: 25, max: 500, step: 25, format: (v) => '$' + v },
-      maxOpenPositions: { label: 'MAX OPEN POSITIONS', value: 3, min: 1, max: 10, step: 1, format: (v) => String(v) },
-      stopLoss: { label: 'STOP LOSS', value: 10, min: 5, max: 50, step: 5, format: (v) => v + '%' },
-      takeProfit: { label: 'TAKE PROFIT', value: 25, min: 5, max: 100, step: 5, format: (v) => v + '%' }
-    },
-    params: {
-      scanFrequency: { label: 'SCAN FREQUENCY', value: 10, min: 1, max: 60, step: 1, format: (v) => v + 's' },
-      minLiquidity: { label: 'MINIMUM LIQUIDITY', value: 25, min: 5, max: 100, step: 5, format: (v) => '$' + v + 'K' },
-      minVolume: { label: 'MINIMUM VOLUME', value: 10, min: 5, max: 100, step: 5, format: (v) => '$' + v + 'K' },
-      maxTokenAge: { label: 'MAX TOKEN AGE', value: 30, min: 5, max: 120, step: 5, format: (v) => v + 'm' }
-    },
-    notifications: {
-      tradeExecuted: { label: 'TRADE EXECUTED', value: true },
-      positionClosed: { label: 'POSITION CLOSED', value: true },
-      newTokenDetected: { label: 'NEW TOKEN DETECTED', value: true },
-      systemError: { label: 'SYSTEM ERROR', value: true }
-    }
-  }
 };

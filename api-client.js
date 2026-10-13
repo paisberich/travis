@@ -244,6 +244,21 @@
     return request('/api/wallet');
   }
 
+  /** Read-only pipeline status. Public endpoint; no provider work is started by reading it. */
+  function getIntelligenceStatus() {
+    return request('/api/intelligence/status');
+  }
+
+  /** Read-only version and phase information. */
+  function getVersion() {
+    return request('/api/version');
+  }
+
+  /** Read-only market provider availability (booleans only; no URLs, no credentials). */
+  function getMarketStatus() {
+    return request('/api/market/status');
+  }
+
   function getSession() {
     return request('/api/auth/session');
   }
@@ -947,6 +962,133 @@
   }
 
   // ------------------------------------------------------------------
+  // Verified settings -> settings view (pure, DOM-free, unit-testable)
+  //
+  // SOURCE OF TRUTH: four existing public read-only endpoints — `GET /api/system/mode` (the
+  // persisted operational state), `GET /api/intelligence/status` (the pipeline's own view:
+  // risk limits, decision provider, kill switch, monitoring and paper parameters),
+  // `GET /api/version` and `GET /api/market/status`. Every displayed value is copied from a
+  // response the backend actually sent. This phase has no configurable-persistence mechanism,
+  // so risk limits and trading parameters are displayed exactly as READ ONLY — the page would
+  // never render a control that claims to change a value the backend cannot persist.
+  // ------------------------------------------------------------------
+
+  /** Maps one assembled settings snapshot, or null when the payload is not the documented shape. */
+  function settingsViewFrom(payload) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+    const mode = payload.mode && typeof payload.mode === 'object' ? payload.mode : null;
+    const intelligence = payload.intelligence && typeof payload.intelligence === 'object' ? payload.intelligence : null;
+    if (!mode || typeof mode.mode !== 'string' || !intelligence) return null;
+    if (intelligence.paperTradingOnly !== true || intelligence.liveTradingEnabled !== false) return null;
+
+    const limits = intelligence.limits && typeof intelligence.limits === 'object' ? intelligence.limits : null;
+    const providerObject = intelligence.provider && typeof intelligence.provider === 'object' ? intelligence.provider : null;
+    const monitoring = intelligence.monitoring && typeof intelligence.monitoring === 'object' ? intelligence.monitoring : null;
+    const version = payload.version && typeof payload.version === 'object' ? payload.version : null;
+    const market = payload.market && typeof payload.market === 'object' ? payload.market : null;
+
+    return {
+      // The operational state exactly as the backend owns it (ON / OFF / UNKNOWN / ...).
+      operationalMode: textOrNull(mode.mode, 16),
+      modePersisted: mode.persisted === true,
+      modeUpdatedAt: timestampOrNull(mode.updatedAt),
+      modeVerified: mode.verified === true,
+      modeAvailable: mode.available === true,
+      systemMode: textOrNull(intelligence.systemMode, 16),
+      liveTradingEnabled: intelligence.liveTradingEnabled === true,
+      paperTradingOnly: true,
+      killSwitch: intelligence.killSwitch === true,
+      killSwitchReason: textOrNull(intelligence.killSwitchReason, 80),
+      limits: limits ? {
+        maxPositionSizeUsd: finiteOrNull(limits.maxPositionSizeUsd),
+        maxPortfolioExposureUsd: finiteOrNull(limits.maxPortfolioExposureUsd),
+        maxOpenPositions: finiteOrNull(limits.maxOpenPositions),
+        maxDailyLossUsd: finiteOrNull(limits.maxDailyLossUsd),
+        maxTradeLossUsd: finiteOrNull(limits.maxTradeLossUsd),
+        maxSlippageBps: finiteOrNull(limits.maxSlippageBps),
+        minConfidence: finiteOrNull(limits.minConfidence),
+        minCashReserveUsd: finiteOrNull(limits.minCashReserveUsd)
+      } : null,
+      provider: providerObject ? {
+        name: textOrNull(providerObject.name, 40) || textOrNull(providerObject.provider, 40),
+        model: textOrNull(providerObject.model, 64)
+      } : null,
+      monitoring: monitoring ? {
+        enabled: monitoring.enabled !== false,
+        maxPositionsPerCycle: finiteOrNull(monitoring.maxPositionsPerCycle),
+        takeProfitTargetIndex: finiteOrNull(monitoring.takeProfitTargetIndex)
+      } : null,
+      priceMaxAgeMs: intelligence.priceSource && typeof intelligence.priceSource === 'object'
+        ? finiteOrNull(intelligence.priceSource.maxAgeMs) : null,
+      outcomeCheckpointsMinutes: Array.isArray(intelligence.outcomeCheckpointsMinutes)
+        ? intelligence.outcomeCheckpointsMinutes.filter((value) => Number.isFinite(value))
+        : [],
+      versionValue: version ? textOrNull(version.version, 16) : null,
+      versionPhase: version ? finiteOrNull(version.phase) : null,
+      marketProviders: market && market.providers && typeof market.providers === 'object'
+        ? {
+            dexscreener: market.providers.dexscreener === true,
+            helius: market.providers.helius === true
+          }
+        : null,
+      operatorControlEnabled: (intelligence && intelligence.operatorControl && typeof intelligence.operatorControl === 'object')
+        ? intelligence.operatorControl.enabled === true
+        : null
+    };
+  }
+
+  function initialSettingsState() {
+    return { phase: 'idle', data: null, loaded: false, error: null, message: null };
+  }
+
+  /**
+   * Pure reducer for the settings page.
+   *
+   * Invariant: `data` is set only from a real backend snapshot, so a failed read can never
+   * turn into configured-looking values. A failed read keeps the previously verified snapshot
+   * and reports the failure; the page never renders a control that appears to save a value
+   * the backend does not persist.
+   */
+  function settingsReducer(state, event) {
+    const current = state || initialSettingsState();
+    const type = event && event.type;
+
+    switch (type) {
+      case 'SETTINGS_LOAD_START':
+        return { ...current, phase: 'loading', message: null };
+
+      case 'SETTINGS_LOAD_OK':
+        return {
+          ...current,
+          phase: 'idle',
+          data: event.data,
+          loaded: true,
+          error: null,
+          message: null
+        };
+
+      case 'SETTINGS_LOAD_FAILED':
+        return {
+          ...current,
+          phase: 'error',
+          error: event.error || 'settings_unavailable',
+          message: event.message || 'The settings snapshot could not be read.'
+        };
+
+      case 'SETTINGS_INVALID_PAYLOAD':
+        return {
+          ...current,
+          phase: 'error',
+          error: 'invalid_payload',
+          message: 'The backend returned a settings response this page does not understand.'
+        };
+
+      default:
+        return current;
+    }
+  }
+
+  // ------------------------------------------------------------------
   // Power state machine (pure, DOM-free, unit-testable)
   // ------------------------------------------------------------------
 
@@ -1056,6 +1198,9 @@
     getPositionOutcomes,
     getPaperJournal,
     getWallet,
+    getIntelligenceStatus,
+    getVersion,
+    getMarketStatus,
     getSession,
     login,
     logout,
@@ -1087,6 +1232,9 @@
     walletViewFrom,
     initialWalletState,
     walletReducer,
+    settingsViewFrom,
+    initialSettingsState,
+    settingsReducer,
     normalizeMode,
     initialPowerState,
     powerReducer,
