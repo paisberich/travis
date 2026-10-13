@@ -261,3 +261,25 @@ Branch `feat/phase5-telegram-readonly`. Before this component the repository con
 - **Backend independence.** Polling is one cycle at a time, every transport failure is absorbed with bounded backoff (cap 30s) and never escalates, so `Telegram` can be down or misconfigured without affecting the analysis or monitoring cycle.
 
 Runtime keys: `TRYN_TELEGRAM_DRIVER` (default `off`), `TRYN_TELEGRAM_CHAT_IDS` (operator chat-id allowlist; required when the driver is `polling`), `TELEGRAM_BOT_TOKEN` (already documented). No dependency was added; the bot API client is a bounded `fetch` wrapper in the module itself. Phase 4 remains unchanged and PR #2 stays unmerged.
+
+## Phase 5 — Mini App initData validation and read-only sessions (component 2)
+
+Branch `feat/phase5-miniapp-auth` adds `backend/telegram/miniapp-auth.js`, a pure, fail-closed
+validator for Telegram Mini App `initData` implementing Telegram's official HMAC-SHA-256 algorithm
+exactly (decoded pairs, `hash` excluded, sorted data-check string, `WebAppData` HMAC key,
+`crypto.timingSafeEqual` after strict hash format/length validation), with a configurable freshness
+window (default 10 minutes, our policy — Telegram mandates no specific age) and a documented 60-second
+clock-skew allowance. Duplicate fields are rejected outright, every failure is a safe result with no
+secret material, and only the verified numeric user id is exposed after signature and freshness both
+succeed. Nothing is logged and nothing but `node:crypto` is used.
+
+Branch `feat/phase5-miniapp-session` adds `POST /api/telegram/session` and
+`backend/telegram/miniapp-session.js`: a short-lived, read-only Mini App session issued only after
+successful initData verification and an allowlist match on the verified user id. The opaque bearer
+token (256 bits, returned exactly once) is stored as a SHA-256 digest only in `miniapp_sessions`
+(migration `0007-phase5-miniapp-sessions`); the lifetime is bounded and configurable
+(`TRYN_MINIAPP_SESSION_TTL_MS`, default 15 minutes), the exchange is rate limited by the standard
+request guard, and wrong signature, stale data and non-allowlisted identities all receive one
+generic `401 miniapp_session_denied`. The Mini App session is never operator authority: it cannot
+satisfy `requireOperator`, the operator token, browser operator sessions or CSRF, and no existing
+gate, read-only endpoint, Telegram command or dashboard behavior changed.

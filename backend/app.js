@@ -20,6 +20,8 @@ const {
 } = require('./system/operational-state');
 const { resolveFrontendAsset } = require('./frontend/assets');
 const { createWalletReader } = require('./wallet/view');
+const { verifyInitData, MAX_INIT_DATA_LENGTH } = require('./telegram/miniapp-auth');
+const { createMiniAppSessionStore, normalizeOperatorIds } = require('./telegram/miniapp-session');
 
 const PRICE_FAILURE_CODES = new Set([
   'price_unavailable',
@@ -74,6 +76,18 @@ function createApp(config = {}) {
   app.locals.db = config.db || null;
   // Read-only wallet reader; constructible here so tests can inject a stub.
   app.locals.walletReader = config.walletReader || (config.secrets ? createWalletReader({ secrets: config.secrets }) : null);
+
+  // Read-only Telegram Mini App sessions (Phase 5, component 2). This store is deliberately
+  // separate from the operator session manager above: a Mini App session is a weaker, short-lived
+  // read-only credential and can never become operator authority.
+  app.locals.miniAppSessions = config.miniAppSessions
+    || (config.db ? createMiniAppSessionStore({ db: config.db, ttlMs: config.telegram?.miniAppSessionTtlMs }) : null);
+  // Bounded, queue-free protection for the unauthenticated session-exchange endpoint, in the
+  // same style as the evaluate guard below. Per process and in memory.
+  app.locals.miniAppSessionGuard = config.miniAppSessionGuard ?? createRequestGuard({
+    minIntervalMs: config.api?.miniAppSessionMinIntervalMs ?? 1_000,
+    maxConcurrent: config.api?.miniAppSessionMaxConcurrent ?? 1
+  });
 
   // Single shared operator credential for this phase. It is read from configuration only, is
   // never serialized into a response and is never written to the journal.
@@ -737,6 +751,109 @@ function createApp(config = {}) {
 
     res.set('Set-Cookie', clearSessionCookie({ secure: isSecureRequest(req) }));
     return res.json({ authenticated: false, revoked, liveTradingEnabled: false });
+  });
+
+  /**
+   * Telegram Mini App session exchange (Phase 5, component 2).
+   *
+   * Exchanges raw Telegram Mini App `initData` for a short-lived, read-only bearer session. The
+   * chain is deliberately strict and fail-closed:
+   *
+   *   1. rate/concurrency guard — this endpoint is unauthenticated by design, so bounded work
+   *      is claimed before any parsing or crypto;
+   *   2. strict body schema — exactly one `initData` string, bounded in length;
+   *   3. configuration — the bot token and the numeric operator allowlist come from server-side
+   *      configuration only. Missing or malformed configuration means no session exists to
+   *      issue (`503 miniapp_disabled`); neither value is ever accepted from, or echoed to, the
+   *      request;
+   *   4. `verifyInitData` — Telegram's signature and freshness, from the existing validator;
+   *   5. allowlist — the verified Telegram user id must match the configured operator id list.
+   *
+   * Steps 4 and 5 return one generic refusal (`401 miniapp_session_denied`) so a caller cannot
+   * probe whether an arbitrary Telegram account is on the allowlist: a wrong signature, stale
+   * data and a non-allowlisted identity are indistinguishable from outside.
+   *
+   * The issued token is a cryptographically random opaque value returned exactly once; only its
+   * SHA-256 digest is stored. The session is read-only and is never operator authority: it does
+   * not satisfy `requireOperator`, the operator token header, a browser operator session or the
+   * CSRF contract, and no existing gate is relaxed for it.
+   */
+  function miniAppSessionRefusal(res) {
+    return res.status(401).json({
+      error: 'miniapp_session_denied',
+      message: 'A Mini App session could not be issued.',
+      liveTradingEnabled: false
+    });
+  }
+
+  app.post('/api/telegram/session', (req, res) => {
+    const lease = app.locals.miniAppSessionGuard.acquire();
+    if (!lease.ok) {
+      res.set('Retry-After', String(Math.max(1, Math.ceil(lease.retryAfterMs / 1_000))));
+      return res.status(429).json({
+        error: lease.code,
+        message: lease.code === 'concurrency_limited'
+          ? 'Another Mini App session request is already in progress.'
+          : 'Mini App session requests are rate limited.',
+        retryAfterMs: lease.retryAfterMs,
+        liveTradingEnabled: false
+      });
+    }
+
+    try {
+      // Strict schema: exactly one `initData` string field, bounded in length. Nothing else.
+      const body = req.body;
+      const keys = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : [];
+      if (keys.length !== 1 || keys[0] !== 'initData' || typeof body.initData !== 'string' || !body.initData) {
+        return res.status(400).json({
+          error: 'invalid_request',
+          message: 'The request body must contain exactly one non-empty initData string.',
+          liveTradingEnabled: false
+        });
+      }
+      const initData = body.initData;
+      if (initData.length > MAX_INIT_DATA_LENGTH) {
+        return res.status(400).json({
+          error: 'invalid_request',
+          message: 'The initData string exceeds the accepted size.',
+          liveTradingEnabled: false
+        });
+      }
+
+      // Server-side configuration only. The bot token never leaves this process, and a missing
+      // or malformed allowlist means the whole exchange is disabled, never open.
+      const botToken = config.secrets?.telegramBotToken || '';
+      const operatorIds = normalizeOperatorIds(config.telegram?.operatorChatIds);
+      const sessions = app.locals.miniAppSessions;
+      if (!botToken.trim() || !operatorIds.ok || !sessions) {
+        return res.status(503).json({
+          error: 'miniapp_disabled',
+          message: 'Mini App sessions are disabled until the Telegram bot configuration is complete.',
+          liveTradingEnabled: false
+        });
+      }
+
+      const verification = verifyInitData(initData, { botToken });
+      if (!verification.ok || !operatorIds.ids.includes(verification.user.id)) {
+        return miniAppSessionRefusal(res);
+      }
+
+      const session = sessions.issue({ userId: verification.user.id });
+      if (!session.ok) return miniAppSessionRefusal(res);
+
+      // The raw token is returned exactly once, to the authorized client only. It is never
+      // logged, never persisted and never included in an error path.
+      return res.json({
+        authenticated: true,
+        readOnly: true,
+        tokenType: 'bearer',
+        token: session.token,
+        expiresAt: session.expiresAt,
+        liveTradingEnabled: false
+      });
+    } finally {
+      lease.release();
+    }
   });
 
   app.get('/api/market/status', (req, res) => {

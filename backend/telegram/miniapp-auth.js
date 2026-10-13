@@ -248,5 +248,8 @@ module.exports = {
   DEFAULT_MAX_AGE_MS,
   DEFAULT_FUTURE_SKEW_MS,
   FAILURE_REASONS,
+  // Exported so callers (the session-exchange route) can reject oversized input early with the
+  // same bound this module enforces, without duplicating the constant.
+  MAX_INIT_DATA_LENGTH,
   verifyInitData
 };

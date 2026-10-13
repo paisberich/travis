@@ -264,6 +264,26 @@ state, the risk gate, the kill switch or any position, and it cannot trigger a s
 or a journal write. An empty, malformed or unreachable data source is reported as unavailable, and
 an unauthorized or unknown message receives a generic rate-limited refusal with no system data.
 
+### Mini App sessions (Phase 5 component 2)
+
+`POST /api/telegram/session` exchanges raw Telegram Mini App `initData` for a short-lived,
+read-only bearer session. The initData signature and freshness are verified with the existing
+validator (`backend/telegram/miniapp-auth.js`, Telegram's official HMAC algorithm), the verified
+Telegram user id must match `TRYN_TELEGRAM_CHAT_IDS`, and the bot token and allowlist come from
+server-side configuration only. A wrong signature, stale data and a non-allowlisted identity all
+receive one generic `401 miniapp_session_denied`, so the endpoint never reveals whether a Telegram
+account is allowlisted; missing or malformed configuration is `503 miniapp_disabled`. The exchange
+is rate limited like the evaluate endpoint (queue-free, `Retry-After`, per process and in memory).
+
+The issued token is a cryptographically random opaque value returned exactly once; only its
+SHA-256 digest is stored (`miniapp_sessions`, migration `0007-phase5-miniapp-sessions`). The
+session is read-only and is never operator authority: it cannot satisfy `requireOperator`, the
+operator token header, a browser operator session or the CSRF contract.
+
+| Variable | Default | Notes |
+|---|---|---|
+| `TRYN_MINIAPP_SESSION_TTL_MS` | `900000` (15 minutes) | Mini App session lifetime. Accepted range 60000 (1 min) to 28800000 (8 h); out-of-range values are rejected at boot by the configuration validator. |
+
 ## Adding a new integration
 
 Before wiring a service, confirm three things and record the answer in the table above: it has a

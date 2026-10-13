@@ -9,6 +9,11 @@ const {
   DEFAULT_MAX_LOGIN_ATTEMPTS,
   DEFAULT_LOGIN_WINDOW_MS
 } = require('../auth/sessions');
+const {
+  DEFAULT_MINIAPP_SESSION_TTL_MS,
+  MIN_MINIAPP_SESSION_TTL_MS,
+  MAX_MINIAPP_SESSION_TTL_MS
+} = require('../telegram/miniapp-session');
 
 dotenv.config();
 
@@ -234,7 +239,15 @@ function createConfig(overrides = {}) {
       // it never reaches into the operator token, the risk gate or the kill switch, and it only
       // ever talks to its own polling data reader (created in `backend/telegram/gateway`).
       driver: String(env.TRYN_TELEGRAM_DRIVER || 'off').trim().toLowerCase(),
-      operatorChatIds: parseChatIds(env.TRYN_TELEGRAM_CHAT_IDS)
+      operatorChatIds: parseChatIds(env.TRYN_TELEGRAM_CHAT_IDS),
+      // Bounded lifetime of a read-only Mini App session (POST /api/telegram/session). The
+      // session is a weaker credential than an operator session and never carries operator
+      // authority, so its lifetime is short by default and capped well below the operator TTL.
+      miniAppSessionTtlMs: numericSetting(env, 'TRYN_MINIAPP_SESSION_TTL_MS', DEFAULT_MINIAPP_SESSION_TTL_MS, {
+        min: MIN_MINIAPP_SESSION_TTL_MS,
+        max: MAX_MINIAPP_SESSION_TTL_MS,
+        integer: true
+      })
     },
     frontend: {
       // The backend serves the existing TRAVIS SCOTT assets same-origin by default, from an

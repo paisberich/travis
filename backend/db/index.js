@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const Database = require('better-sqlite3');
 
-const CURRENT_SCHEMA_VERSION = '6';
+const CURRENT_SCHEMA_VERSION = '7';
 
 /**
  * Ordered, additive migrations.
@@ -287,6 +287,26 @@ const MIGRATIONS = [
       )`,
       `CREATE INDEX IF NOT EXISTS idx_operator_sessions_expires
         ON operator_sessions(expires_at)`
+    ]
+  },
+  {
+    id: '0007-phase5-miniapp-sessions',
+    statements: [
+      // Read-only Telegram Mini App sessions (Phase 5, component 2). Only a SHA-256 digest of
+      // the bearer token is stored, so a database read cannot replay a live session. No secret
+      // of any kind is written here: no bot token, no raw initData, no raw bearer token, no user
+      // payload — the digest, the verified numeric user id and timestamps are the whole table.
+      `CREATE TABLE IF NOT EXISTS miniapp_sessions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        token_hash TEXT NOT NULL UNIQUE,
+        telegram_user_id INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        last_seen_at TEXT,
+        revoked_at TEXT
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_miniapp_sessions_expires
+        ON miniapp_sessions(expires_at)`
     ]
   }
 ];
