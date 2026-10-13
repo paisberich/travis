@@ -6,15 +6,16 @@ This repository currently contains a static, mock-driven TRAVIS SCOTT frontend w
 
 ### Root files
 
-- `index.html` — home screen for the TRAVIS SCOTT dashboard; shows power state, account metrics, and recent activity.
+- `index.html` — home screen for the TRAVIS SCOTT dashboard; shows power state, account metrics, recent activity, and the INTELLIGENCE SIGNALS section (`#signalsList`, `#signalsNote`, `#signalsGeneration`, `#signalsEmpty`, `#signalsRefresh`).
 - `live.html` — market watch / live scanner page with a mock token scanner, chart, volume bars, analysis checklist, and activity feed.
 - `positions.html` — open positions dashboard with position cards and intraday charts.
 - `wallet.html` — wallet and capital overview with balance summary, performance metrics, allocation list, and copyable wallet address.
 - `settings.html` — mock configuration page for system status, risk controls, trading parameters, notifications, and reset action.
 - `style.css` — shared visual system for the entire frontend, including layout, typography, grid, buttons, rows, toggles, chart styling, and panels.
 - `app.js` — shared SVG utility layer used by all pages; draws charts, toggles, sliders, and clipboard helpers.
-- `mock-data.js` — single source of mock data for the entire frontend; all values are generated here so backend replacement can happen later without rewriting the UI.
-- `home.js` — home-page interaction logic for the power toggle and dashboard state.
+- `mock-data.js` — single source of mock data for the entire frontend; all values are generated here so backend replacement can happen later without rewriting the UI. It deliberately contains no `signals` section: the home signals section has no mock fallback and shows real backend records or an explicit empty/error state.
+- `api-client.js` — same-origin TRYN API client used by the home page: the ON/OFF control (session, CSRF), the public system state, and the read-only persisted intelligence records (`GET /api/intelligence/decisions`). It contains no credential and never calls a state-changing or work-starting route.
+- `home.js` — home-page interaction logic for the power toggle and dashboard state. It also renders the signals section from real persisted backend records; the account metric tiles and the activity panel still read `mock-data.js`.
 - `live.js` — live screen simulation including animated chart updates, volume bars, and activity feed.
 - `positions.js` — renders active positions and their price curves.
 - `settings.js` — renders configuration cards and reset demo values without touching any backend.
@@ -42,9 +43,9 @@ This repository currently contains a static, mock-driven TRAVIS SCOTT frontend w
 
 ### Mock data and API assumptions
 
-- All displayed values are populated from `mock-data.js`.
+- All displayed values are populated from `mock-data.js` except the home power state and the home signals section, which are read from the TRYN backend through `api-client.js`.
 - The frontend comments explicitly describe a future migration from mock data to a TRYN API response model.
-- No actual fetch, AJAX, WebSocket, or wallet connection code is present.
+- The only network access is the same-origin `fetch` in `api-client.js`: `GET /api/system/mode`, `POST /api/system/mode`, `GET|POST|DELETE /api/auth/session` and the read-only `GET /api/intelligence/decisions`. No WebSocket and no wallet connection code is present.
 
 ### Browser APIs
 

@@ -59,6 +59,21 @@
     </div>
   </section>
 
+  <section class="signals" aria-label="Intelligence signals">
+    <div class="signals-head">
+      <p class="section-label">INTELLIGENCE SIGNALS</p>
+      <button class="signals-refresh" id="signalsRefresh" type="button" aria-busy="false">REFRESH</button>
+    </div>
+    <p class="signals-source" id="signalsSource">PERSISTED RECORDS · TRYN /api/intelligence/decisions · PAPER ONLY, NOT AN EXECUTION INSTRUCTION</p>
+    <p class="signals-note" id="signalsNote" role="status" aria-live="polite">LOADING INTELLIGENCE SIGNALS…</p>
+    <p class="signals-generation" id="signalsGeneration">CHECKING THE OPERATIONAL STATE…</p>
+    <div class="signals-list" id="signalsList"></div>
+    <div class="signals-empty" id="signalsEmpty" hidden>
+      <p class="signals-empty-title">NO INTELLIGENCE RECORDS</p>
+      <p class="signals-empty-copy">The backend has persisted no decision records yet. Signals appear here once a scan and an evaluation have recorded one.</p>
+    </div>
+  </section>
+
   <div class="bottom-spacer"></div>
 </div>
 

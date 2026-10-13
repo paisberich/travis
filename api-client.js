@@ -25,6 +25,10 @@
 
   const CSRF_HEADER = 'x-tryn-csrf';
   const MODES = ['ON', 'OFF'];
+  // How many persisted records the home page asks for, and how many it renders. The endpoint
+  // bounds the request further; the render bound keeps a refresh from growing the list forever.
+  const SIGNAL_LIMIT = 10;
+  const MAX_SIGNAL_ROWS = 10;
 
   // Same origin by default; a host page may override before this script loads.
   const API_BASE = '';
@@ -154,6 +158,22 @@
     return request('/api/system/mode', { method: 'POST', body, csrf: true });
   }
 
+  /**
+   * Read-only persisted intelligence records. Public endpoint; no credentials are involved.
+   *
+   * `GET /api/intelligence/decisions` returns rows the pipeline has already written to
+   * `decision_records` and `risk_decisions`. Reading it is side-effect free: it starts no scan,
+   * contacts no decision provider and opens no paper position. The page never calls the routes
+   * that do (`POST /api/scan`, `POST /api/intelligence/evaluate`).
+   */
+  function getIntelligenceRecords(limit) {
+    const requested = Number(limit);
+    const safe = Number.isFinite(requested)
+      ? Math.max(1, Math.min(50, Math.floor(requested)))
+      : SIGNAL_LIMIT;
+    return request('/api/intelligence/decisions?limit=' + safe);
+  }
+
   function getSession() {
     return request('/api/auth/session');
   }
@@ -178,6 +198,205 @@
       clearAuth();
       return result;
     });
+  }
+
+  // ------------------------------------------------------------------
+  // Persisted intelligence records -> signal rows (pure, DOM-free, unit-testable)
+  //
+  // SOURCE OF TRUTH: the rows returned by `GET /api/intelligence/decisions`, which are the
+  // persisted `decision_records` and `risk_decisions` rows and nothing else. Every field below
+  // is copied from a record the backend returned, or is null; nothing is defaulted, guessed or
+  // taken from `mock-data.js`. A record the backend did not send is never invented.
+  // ------------------------------------------------------------------
+
+  /** A base58 Solana address. Anything else is display text and is never used as a link target. */
+  function isSolanaAddress(value) {
+    return typeof value === 'string' && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(value.trim());
+  }
+
+  /** Shortened mint for the row headline; the full value is always rendered underneath it. */
+  function shortMint(mint) {
+    if (typeof mint !== 'string') return null;
+    const value = mint.trim();
+    if (!value) return null;
+    return isSolanaAddress(value) ? value.slice(0, 4) + '\u2026' + value.slice(-4) : value;
+  }
+
+  /** `created_at` as a compact UTC stamp, or null when the value is not a usable timestamp. */
+  function formatRecordedAt(value) {
+    if (typeof value !== 'string' || !value.trim()) return null;
+    const parsed = Date.parse(value);
+    if (!Number.isFinite(parsed)) return null;
+    const iso = new Date(parsed).toISOString();
+    return iso.slice(0, 10) + ' ' + iso.slice(11, 16) + 'Z';
+  }
+
+  function textOrNull(value, maxLength) {
+    if (typeof value !== 'string') return null;
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    return maxLength ? trimmed.slice(0, maxLength) : trimmed;
+  }
+
+  /**
+   * The risk verdict exactly as the backend recorded it: `risk_decisions.allowed` and
+   * `.executable`. It is never inferred from the decision, and nothing is called "approved":
+   * the words shown are the recorded flags themselves.
+   */
+  function riskVerdict(allowed, executable) {
+    if (!allowed) return 'REJECTED';
+    return executable ? 'EXECUTABLE' : 'NOT EXECUTABLE';
+  }
+
+  /** Maps one persisted `risk_decisions` row, or null when there is none for the mint. */
+  function riskSummary(row) {
+    if (!row || typeof row !== 'object') return null;
+    const allowed = row.allowed === true;
+    const executable = row.executable === true;
+    return {
+      allowed,
+      executable,
+      failClosed: row.failClosed === true,
+      verdict: riskVerdict(allowed, executable),
+      intent: textOrNull(row.intent, 16),
+      reasons: (Array.isArray(row.reasons) ? row.reasons : [])
+        .map((reason) => (reason && typeof reason === 'object' ? textOrNull(reason.code, 60) : textOrNull(reason, 60)))
+        .filter(Boolean)
+        .slice(0, 6),
+      recordedAt: typeof row.createdAt === 'string' && Number.isFinite(Date.parse(row.createdAt)) ? row.createdAt : null
+    };
+  }
+
+  function newestRiskByMint(riskDecisions) {
+    const byMint = new Map();
+    for (const row of Array.isArray(riskDecisions) ? riskDecisions : []) {
+      const mint = textOrNull(row && row.tokenAddress, 64);
+      if (!mint) continue;
+      const previous = byMint.get(mint);
+      if (!previous || Number(row.id) > Number(previous.id)) byMint.set(mint, row);
+    }
+    return byMint;
+  }
+
+  /**
+   * One row per persisted `decision_records` row, newest first.
+   *
+   * `evaluated` distinguishes a validated decision from a record whose model output failed schema
+   * validation (`payload.ok === false`): both are real persisted records, but only the first was
+   * ever an evaluated intelligence signal. `risk` is the newest recorded risk verdict for the same
+   * mint, or null; a mint with no recorded verdict shows no verdict rather than a favourable one.
+   *
+   * Returns null when the payload is not the documented response shape, so a caller can tell an
+   * unusable response apart from an empty result.
+   */
+  function signalRowsFrom(payload) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+    if (!Array.isArray(payload.decisions)) return null;
+
+    const riskByMint = newestRiskByMint(payload.riskDecisions);
+    const rows = [];
+
+    for (const record of payload.decisions) {
+      if (!record || typeof record !== 'object') continue;
+      const recordId = Number(record.id);
+      if (!Number.isInteger(recordId)) continue;
+
+      const body = record.payload && typeof record.payload === 'object' ? record.payload : null;
+      const evaluated = Boolean(body && body.ok === true);
+      const decision = body && body.decision && typeof body.decision === 'object' ? body.decision : null;
+      const mint = textOrNull(record.tokenAddress, 64);
+
+      rows.push({
+        recordId,
+        mint,
+        classification: textOrNull(record.decision, 16),
+        confidence: Number.isFinite(record.confidence) ? Number(record.confidence) : null,
+        rationale: textOrNull(record.rationale, 400),
+        provider: textOrNull(record.provider, 64),
+        model: textOrNull(record.model, 128),
+        timeframeMinutes: decision && Number.isInteger(decision.timeframeMinutes) ? decision.timeframeMinutes : null,
+        evaluated,
+        fallback: Boolean(body && body.fallback === true),
+        recordedAt: typeof record.createdAt === 'string' && Number.isFinite(Date.parse(record.createdAt))
+          ? record.createdAt
+          : null,
+        risk: mint ? riskSummary(riskByMint.get(mint)) : null
+      });
+    }
+
+    return rows.sort(compareSignalRows).slice(0, MAX_SIGNAL_ROWS);
+  }
+
+  /** Newest record first, by the record's own timestamp and then by its id. */
+  function compareSignalRows(left, right) {
+    const leftAt = left && left.recordedAt ? Date.parse(left.recordedAt) : 0;
+    const rightAt = right && right.recordedAt ? Date.parse(right.recordedAt) : 0;
+    if (leftAt !== rightAt) return rightAt - leftAt;
+    return Number(right.recordId) - Number(left.recordId);
+  }
+
+  /**
+   * Merges a refresh into the rows already shown, keyed by the persisted record's own id, so
+   * refreshing can never display the same record twice.
+   */
+  function mergeSignalRows(existing, incoming) {
+    const byId = new Map();
+    for (const row of [].concat(existing || [], incoming || [])) {
+      if (row && Number.isInteger(row.recordId)) byId.set(row.recordId, row);
+    }
+    return Array.from(byId.values()).sort(compareSignalRows).slice(0, MAX_SIGNAL_ROWS);
+  }
+
+  function initialSignalsState() {
+    return { phase: 'idle', rows: [], loaded: false, error: null, message: null };
+  }
+
+  /**
+   * Pure reducer for the signals section.
+   *
+   * Invariant: `rows` only ever holds rows mapped from a real backend response, so a failure can
+   * never turn into fabricated signals. `phase: 'error'` with no rows (a failed read) and
+   * `phase: 'idle'` with no rows (a successful read that found none) are distinct states, and the
+   * page renders them differently. Rows already loaded are real persisted records, so a failed
+   * refresh keeps them and reports the failure instead of blanking the section.
+   */
+  function signalsReducer(state, event) {
+    const current = state || initialSignalsState();
+    const type = event && event.type;
+
+    switch (type) {
+      case 'SIGNALS_LOAD_START':
+        return { ...current, phase: 'loading', message: null };
+
+      case 'SIGNALS_LOAD_OK':
+        return {
+          ...current,
+          phase: 'idle',
+          rows: mergeSignalRows(current.rows, event.rows),
+          loaded: true,
+          error: null,
+          message: null
+        };
+
+      case 'SIGNALS_LOAD_FAILED':
+        return {
+          ...current,
+          phase: 'error',
+          error: event.error || 'signals_unavailable',
+          message: event.message || 'The intelligence records could not be read.'
+        };
+
+      case 'SIGNALS_INVALID_PAYLOAD':
+        return {
+          ...current,
+          phase: 'error',
+          error: 'invalid_payload',
+          message: 'The backend returned an intelligence response this page does not understand.'
+        };
+
+      default:
+        return current;
+    }
   }
 
   // ------------------------------------------------------------------
@@ -276,13 +495,24 @@
     API_BASE,
     CSRF_HEADER,
     MODES,
+    SIGNAL_LIMIT,
+    MAX_SIGNAL_ROWS,
     request,
     getSystemMode,
     setSystemMode,
+    getIntelligenceRecords,
     getSession,
     login,
     logout,
     isAuthError,
+    isSolanaAddress,
+    shortMint,
+    formatRecordedAt,
+    signalRowsFrom,
+    mergeSignalRows,
+    compareSignalRows,
+    initialSignalsState,
+    signalsReducer,
     normalizeMode,
     initialPowerState,
     powerReducer,

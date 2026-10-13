@@ -20,7 +20,8 @@ const ROOT = path.join(__dirname, '..');
 const SCRIPTS = ['mock-data.js', 'api-client.js', 'home.js'];
 const ELEMENT_IDS = [
   'powerBtn', 'powerNote', 'powerAuthForm', 'powerAuthToken', 'statusDot', 'statusText',
-  'metricBalance', 'metricPnl', 'metricPositions', 'metricWinRate', 'activityMessage', 'activityTimestamp'
+  'metricBalance', 'metricPnl', 'metricPositions', 'metricWinRate', 'activityMessage', 'activityTimestamp',
+  'signalsRefresh', 'signalsNote', 'signalsGeneration', 'signalsList', 'signalsEmpty'
 ];
 const OPERATOR_VALUE = 'test-operator-token-abcdefghijklmnop';
 const OFF_NOTE = 'SYSTEM OFF — NO NEW SCANS OR PAPER ENTRIES';
@@ -33,10 +34,14 @@ function createElement(id) {
   const listeners = new Map();
   return {
     id,
+    className: '',
     textContent: '',
     disabled: false,
     hidden: false,
     value: '',
+    children: [],
+    appendChild(child) { this.children.push(child); return child; },
+    replaceChildren(...nodes) { this.children = nodes.slice(); },
     classList: {
       add: (name) => { classes.add(name); },
       remove: (name) => { classes.delete(name); },
@@ -65,11 +70,23 @@ function createElement(id) {
  * Boots the real frontend scripts in a sandbox with a stub DOM and a scripted `fetch`.
  * The handler is installed *before* the scripts run, because `home.js` reads the state as it loads.
  */
+/** The documented empty response for `GET /api/intelligence/decisions`. */
+function emptyRecordsHandler() {
+  return {
+    status: 200,
+    text: async () => JSON.stringify({ liveTradingEnabled: false, decisions: [], riskDecisions: [] })
+  };
+}
+
 function bootFrontend(handler) {
   const elements = new Map(ELEMENT_IDS.map((id) => [id, createElement(id)]));
-  const document = { getElementById: (id) => elements.get(id) || null };
+  const document = {
+    getElementById: (id) => elements.get(id) || null,
+    createElement: (tagName) => createElement(tagName)
+  };
   const calls = [];
   let current = handler || null;
+  let recordsHandler = emptyRecordsHandler;
 
   const sandbox = {
     console,
@@ -78,6 +95,9 @@ function bootFrontend(handler) {
     fetch: (url, init) => {
       const call = { method: (init && init.method) || 'GET', url, init };
       calls.push(call);
+      // The page also reads the real persisted intelligence records; a test scripts that
+      // separately so the state-machine cases below only have to answer the control routes.
+      if (String(url).startsWith('/api/intelligence/decisions')) return recordsHandler(call);
       if (!current) throw new Error(`unexpected request: ${call.method} ${url}`);
       return current(call);
     }
@@ -93,7 +113,8 @@ function bootFrontend(handler) {
     calls,
     api: sandbox.TS_API,
     element: (id) => elements.get(id),
-    respondWith: (fn) => { current = fn; }
+    respondWith: (fn) => { current = fn; },
+    respondWithRecords: (fn) => { recordsHandler = fn; }
   };
 }
 
@@ -124,10 +145,15 @@ test('criterion 9: the page renders the state the backend returns, never a local
   const ui = bootFrontend(modeHandler('OFF'));
   await settle();
 
-  assert.equal(ui.calls.length, 1);
-  assert.equal(ui.calls[0].method, 'GET');
-  assert.equal(ui.calls[0].url, '/api/system/mode');
-  assert.equal(ui.calls[0].init.credentials, 'same-origin');
+  // Loading the page reads state and persisted records and nothing else: no scan, no evaluation.
+  assert.deepEqual(ui.calls.map((call) => call.url).sort(), [
+    '/api/intelligence/decisions?limit=10',
+    '/api/system/mode'
+  ]);
+  assert.ok(ui.calls.every((call) => call.method === 'GET'), 'loading the page must only read');
+  const modeCall = ui.calls.find((call) => call.url === '/api/system/mode');
+  assert.equal(modeCall.method, 'GET');
+  assert.equal(modeCall.init.credentials, 'same-origin');
 
   const button = ui.element('powerBtn');
   assert.equal(button.textContent, 'OFF');
@@ -177,9 +203,10 @@ test('criterion 9: a pending save shows a pending state and does not display the
   deferred.respond(200, { mode: 'ON', operational: true, changed: true });
   await settle();
 
-  assert.equal(ui.calls[1].method, 'POST');
-  assert.equal(ui.calls[1].url, '/api/system/mode');
-  assert.deepEqual(JSON.parse(ui.calls[1].init.body), { mode: 'ON' });
+  const saves = ui.calls.filter((call) => call.method === 'POST');
+  assert.equal(saves.length, 1);
+  assert.equal(saves[0].url, '/api/system/mode');
+  assert.deepEqual(JSON.parse(saves[0].init.body), { mode: 'ON' });
   assert.equal(button.textContent, 'ON', 'the confirmed state is what the server returned');
   assert.equal(button.getAttribute('aria-busy'), 'false');
   assert.equal(button.getAttribute('aria-pressed'), 'true');

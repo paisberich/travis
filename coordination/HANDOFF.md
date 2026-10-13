@@ -234,6 +234,88 @@ Additional Context
 `README.md` (operational state and operator control boundary), `docs/configuration.md` (operational
 state and browser session sections), `docs/architecture.md`.
 
+Handoff ID: HO-003
+
+* Date: 2026-10-13
+* Task ID: COORD-003 (Phase 4 component 2: real intelligence signals on the existing home page)
+* From: Buffy (Freebuff agent)
+* To: project owner / next agent working on Phase 4
+* Status: OPEN
+
+Objective
+
+Surface the real persisted backend intelligence records on the existing home page without
+redesigning it, without inventing a route or a schema, without any mock fallback, and without
+starting a scan, an evaluation, an AI provider call or a paper entry — on a dedicated branch based
+on the Phase 4 component 1 head, at zero cost, with LIVE mode still impossible.
+
+Work Completed
+
+* Added an INTELLIGENCE SIGNALS section to `index.html` between RECENT ACTIVITY and the bottom
+  spacer. The TRAVIS SCOTT wordmark, header, status row, ON/OFF control, metric grid, activity
+  panel, navigation and scripts are unchanged, and no separate page or navigation entry exists.
+* Source of truth (inspected, not assumed): `GET /api/intelligence/decisions`, a public read-only
+  route added in Phase 3, returning `{ liveTradingEnabled, decisions, riskDecisions }` from the
+  persisted `decision_records` and `risk_decisions` tables. One row per persisted decision record;
+  the newest recorded risk verdict for the same mint is shown next to it. Absent fields stay
+  absent, the displayed risk words are the recorded `allowed`/`executable` flags themselves, and
+  nothing is labelled approved to trade.
+* Empty, error and malformed states are distinct: a successful read with no records shows an empty
+  panel, an unreachable backend or a refused request shows the failure (including the server's own
+  message), and a 200 with an unexpected body is reported as unreadable. No mock signals exist to
+  fall back to (`mock-data.js` has no `signals` section).
+* Refresh merges by the record's own id, so a refresh cannot duplicate a record. The section states
+  whether new signals can be generated, so stored history is not mistaken for activity while OFF or
+  while the operational state is unverified.
+* The ON/OFF operational gate, the operator gate, the browser session, the risk gate and the kill
+  switch are untouched; the page reads and never calls a state-changing or work-starting route.
+
+Files Changed
+
+* `index.html`, `style.css`, `home.js`, `api-client.js`
+* `tests/phase4-home-signals.test.js` (new), `tests/phase4-frontend-dom.test.js` (the page now makes
+  one extra read-only request; its assertions were extended, none weakened)
+* `README.md`, `docs/frontend-inventory.md`, `coordination/HANDOFF.md`
+
+Verification
+
+* Checks performed: `npm test` (including the 13 new signals tests), `node scripts/smoke-phase3-hardening.js`
+  and `node scripts/smoke-phase4-state.js`.
+* Actual results: recorded by the coordinator in this component's final report; not restated here.
+* Checks not performed: no live provider call, no deployed-environment test, no browser rendering
+  of the real page (the shipped scripts run against a stub DOM in the tests) and no LIVE-mode run
+  (prohibited for this task).
+
+Current State
+
+Implemented on `feat/phase4-home-signals`, branched from `1c804f2` (the Phase 4 component 1 head).
+`main` is untouched, PR #2 stays open and unmerged, and no dependency, credential or paid service
+was added.
+
+Blockers
+
+None. Note that the section shows the stored history the backend already has: with a fresh database
+it is empty until an operator turns the system ON and an evaluation records a decision.
+
+Required Next Action
+
+Review the section on a running instance with a persisted record (turn the state ON, run one
+bounded evaluation, then load the home page) and confirm the row matches that record.
+
+Acceptance Criteria
+
+* The row values equal the persisted `decision_records` and `risk_decisions` values for the shown
+  record, including the mint, classification, confidence, rationale and recorded timestamp.
+* No reading of the page adds a decision, a risk or a paper row, and the gated routes still refuse
+  new work while OFF.
+* The remaining Phase 4 components (per-operator identity, Telegram, orchestrator) are not started
+  in this branch.
+
+Additional Context
+
+`README.md` (Phase 4 handoff and known limitations), `docs/frontend-inventory.md`,
+`tests/phase4-home-signals.test.js`.
+
 Do not infer that another agent has received or completed work unless that has been verified.
 
 Resolution Rules

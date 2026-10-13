@@ -378,6 +378,151 @@ button { font-family: inherit; }
 .log-row.is-latest .log-event { color: var(--text); }
 
 /* ============================================================
+   INTELLIGENCE SIGNALS (home)
+============================================================ */
+.signals {
+  width: 100%;
+  margin-top: 36px;
+  padding-bottom: 8px;
+}
+
+.signals-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.signals-head .section-label { margin: 0 0 14px; }
+
+.signals-refresh {
+  background: transparent;
+  border: 1px solid var(--border-strong);
+  color: var(--text-dim);
+  font-size: 0.58rem;
+  letter-spacing: 0.1em;
+  font-weight: 500;
+  padding: 5px 10px;
+  cursor: pointer;
+  transition: color 160ms ease, border-color 160ms ease;
+}
+
+.signals-refresh:hover:not(:disabled) { color: var(--text); border-color: var(--text-dim); }
+.signals-refresh:disabled { color: var(--text-faint); border-color: var(--border); cursor: progress; }
+
+.signals-source {
+  font-size: 0.6rem;
+  letter-spacing: 0.08em;
+  color: var(--text-faint);
+  margin: 0 0 12px;
+}
+
+.signals-note {
+  font-size: 0.68rem;
+  letter-spacing: 0.09em;
+  color: var(--text-faint);
+  margin: 0 0 4px;
+}
+
+.signals-note.is-error { color: var(--text-dim); }
+
+.signals-generation {
+  font-size: 0.62rem;
+  letter-spacing: 0.07em;
+  line-height: 1.5;
+  color: var(--text-faint);
+  margin: 0 0 16px;
+}
+
+.signals-list { display: flex; flex-direction: column; gap: 14px; }
+
+.signal { border: 1px solid var(--border); padding: 14px 16px; }
+
+.signal-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.signal-token {
+  font-family: var(--font-display);
+  font-weight: 700;
+  font-size: 1.15rem;
+  letter-spacing: 0.02em;
+}
+
+.signal-class {
+  flex-shrink: 0;
+  font-size: 0.58rem;
+  letter-spacing: 0.12em;
+  font-weight: 500;
+  color: var(--text-dim);
+  border: 1px solid var(--border-strong);
+  padding: 3px 7px;
+}
+
+.signal-class.is-buy { background: var(--on); border-color: var(--on); color: var(--on-text); }
+.signal-class.is-exit { border-color: var(--text-dim); color: var(--text); }
+.signal-class.is-unknown { border-style: dashed; color: var(--text-faint); }
+
+.signal-mint {
+  font-size: 0.64rem;
+  letter-spacing: 0.02em;
+  color: var(--text-dim);
+  word-break: break-all;
+  margin: 6px 0 0;
+}
+
+.signal-meta {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.signal-meta-cell { display: flex; flex-direction: column; gap: 4px; }
+.signal-meta-cell:not(:first-child) { padding-left: 12px; border-left: 1px solid var(--border); }
+.signal-meta-value { font-size: 0.78rem; font-weight: 500; font-variant-numeric: tabular-nums; }
+.signal-meta-label { font-size: 0.56rem; letter-spacing: 0.1em; color: var(--text-faint); }
+
+.signal-rationale {
+  font-size: 0.74rem;
+  line-height: 1.5;
+  color: var(--text-dim);
+  margin: 10px 0 0;
+}
+
+.signal-flags,
+.signal-status,
+.signal-provenance {
+  font-size: 0.6rem;
+  letter-spacing: 0.07em;
+  line-height: 1.5;
+  color: var(--text-faint);
+  margin: 8px 0 0;
+}
+
+.signal-status { color: var(--text-dim); }
+
+.signals-empty {
+  border: 1px solid var(--border);
+  padding: 26px 20px;
+  text-align: center;
+}
+
+.signals-empty-title {
+  font-family: var(--font-display);
+  font-weight: 700;
+  font-size: 1rem;
+  letter-spacing: 0.02em;
+  margin: 0 0 8px;
+}
+
+.signals-empty-copy { font-size: 0.74rem; color: var(--text-dim); margin: 0; }
+
+/* ============================================================
    SCANNER (live)
 ============================================================ */
 .scanner-panel { border: 1px solid var(--border); padding: 18px; }
