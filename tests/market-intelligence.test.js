@@ -568,7 +568,7 @@ test('market API exposes scan results and snapshots without enabling LIVE mode',
       snapshots: { getRecentForToken: () => [{ candidate }] }
     }
   };
-  const app = createApp(config);
+  const app = createApp({ ...config, allowUnverifiedOperationalState: true });
 
   const scan = await withOperator(require('supertest')(app).post('/api/scan'));
   assert.equal(scan.status, 200);

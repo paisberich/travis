@@ -674,17 +674,31 @@ test('criterion 10: the same-origin asset allowlist exposes only the frontend', 
   });
 });
 
-test('criterion 10: an unmanaged instance is reported as unmanaged rather than operational', async () => {
+test('criterion 10: an instance that cannot verify its operational state reports it and refuses new work', async () => {
   await withDatabase(async (db) => {
-    // The Phase 3 programmatic path: an app built without the persisted store. It must not claim to
-    // be ON, and it must keep working exactly as Phase 3 did.
+    // The programmatic path: an app built without the persisted store. It must not claim to be ON,
+    // it must not claim to be safely OFF, and — since Phase 4 security fix 1 — it must refuse new
+    // work instead of continuing as Phase 3 did. `allowUnverifiedOperationalState` is the explicit,
+    // test/library-only isolation for a store-less instance; a deployed instance never sets it.
     const config = createConfig(operatorConfig({ TRYN_SYSTEM_MODE: 'PAPER', TRYN_LOG_LEVEL: 'error' }));
     const app = createApp({ ...config, db });
     const status = await request(app).get('/api/system/mode');
     assert.equal(status.status, 200);
     assert.equal(status.body.mode, 'UNMANAGED');
     assert.equal(status.body.operational, null);
+    assert.equal(status.body.available, false);
+    assert.equal(status.body.verified, false);
+    assert.equal(status.body.controlGate.allowed, false);
+    assert.equal(status.body.controlGate.decision, 'unavailable');
     assert.equal(status.body.liveTradingEnabled, false);
+
+    for (const path of ['/api/scan', '/api/intelligence/evaluate']) {
+      const refused = await request(app).post(path).set(OPERATOR_HEADER, OPERATOR_TOKEN).send({});
+      assert.equal(refused.status, 503, path);
+      assert.equal(refused.body.error, 'operational_state_unavailable', path);
+      assert.equal(refused.body.controlAvailable, false, path);
+      assert.equal(refused.body.liveTradingEnabled, false, path);
+    }
 
     const change = await request(app)
       .post('/api/system/mode')

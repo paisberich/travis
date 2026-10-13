@@ -227,16 +227,26 @@ adds per-operator identity and scoping on top of the same gate.
 transaction; migration `0006-phase4-operational-state` creates the audit table and the session
 table. Migration seeding is idempotent, so a new or unrecorded installation starts `OFF` while an
 operator's recorded value is restored after a restart. The read path fails closed: an unreadable or
-unparseable value is reported as OFF with a `stateError`.
+unparseable value, and a value that was never recorded at all, are *unverifiable* — reported as
+`mode: 'UNKNOWN'` with `available: false`, never as a verified `OFF` and never as `ON`.
 
-The state is enforced at three points, so no orchestration path can open new exposure while OFF:
-the route gate on `POST /api/scan` and `POST /api/intelligence/evaluate` (`409 system_off`),
-`evaluateLatestScan` which returns `status: 'blocked'` before reading a candidate, and the entry
-branch of the pipeline, which refuses the simulated buy as a last line of defence. OFF is
-flatten-only: monitoring and the close route stay available so an open position can still be marked,
-stopped out or closed at a trusted price, and nothing is closed, erased or re-priced by the state
-change itself. The state is injected by `startServer()`; a pipeline or app built without it (as the
-tests do) is unmanaged and keeps Phase 3 behaviour.
+`createOperationalGate()` resolves the state to exactly one of `on`, `off` or `unavailable`, and
+both the routes and the orchestration path call it, so the two can never disagree. A verified `ON`
+permits new work (the risk gate and the kill switch still decide every action); a verified `OFF`
+refuses with `409 system_off`; anything unverifiable refuses with `503
+operational_state_unavailable`. The gate is enforced at four points, so no orchestration path can
+open new exposure: the operator gate runs first (an unknown state never relaxes authentication),
+then the route gate on `POST /api/scan` and `POST /api/intelligence/evaluate`, then
+`evaluateLatestScan`/`evaluateCandidate` (a direct in-process call is refused before any candidate,
+decision or risk assessment), and finally the entry branch of the pipeline, which refuses the
+simulated buy as a last line of defence. Unverifiable is flatten-only, like `OFF`: monitoring and
+the close route stay available so an open position can still be marked, stopped out or closed at a
+trusted price, and nothing is closed, erased or re-priced by the state change itself.
+
+The state is injected by `startServer()`. A pipeline or app built without it is unmanaged and
+fails closed rather than continuing; the only way to run without a store is the explicit,
+construction-time `allowUnverifiedOperationalState` opt-out that the library/test harnesses use. It
+is not a configuration key, it is never read from the environment and it is ignored in production.
 
 `backend/auth/sessions.js` is the browser path to the same operator authority. `POST
 /api/auth/session` compares the operator credential in constant time and issues a random session

@@ -85,9 +85,9 @@ Decisions, risk and paper trading:
 
 System state and operator session:
 
-- `GET /api/system/mode` — public, read-only operational state: the current mode (`ON`, `OFF` or `UNMANAGED`), when and how it last changed, the semantics of that state, the authentication contract and the last five audit entries. It never contains a credential.
+- `GET /api/system/mode` — public, read-only operational state: the current mode (`ON`, `OFF`, `UNKNOWN` when the persisted state cannot be verified, or `UNMANAGED` when the instance carries no store), `available`/`verified`, when and how it last changed, the semantics of that state, the resolved `controlGate` decision, the authentication contract and the last five audit entries. It never contains a credential.
 - `POST /api/system/mode` — set the state to `ON` or `OFF` (`{ "mode": "ON" }`). Operator credential required; anything else is `400 invalid_mode` with `allowed: ["ON", "OFF"]`.
-- `POST /api/scan` and `POST /api/intelligence/evaluate` answer `409 system_off` while the state is `OFF`.
+- `POST /api/scan` and `POST /api/intelligence/evaluate` answer `409 system_off` while the state is a verified `OFF`, and `503 operational_state_unavailable` when the state is missing, unreadable or malformed. Neither answer reaches a market provider.
 - `GET /api/auth/session` — whether the caller currently holds a live operator session.
 - `POST /api/auth/session` — exchange the operator credential for an `HttpOnly`, `SameSite=Strict` session cookie (plus `Secure` over TLS) and the CSRF value the browser must echo in `x-tryn-csrf`. The credential arrives in the request body and is never stored or echoed.
 - `DELETE /api/auth/session` — end the session and clear the cookie.
@@ -169,6 +169,20 @@ The home-page power button is no longer local browser state. `GET /api/system/mo
 - If the persisted value cannot be read or parsed, the state reports `OFF` with a `stateError`: the read fails closed.
 - `TRYN_SESSION_TTL_MS` (28800000 = 8 hours, bounds 60000 to 30 days), `TRYN_LOGIN_MAX_ATTEMPTS` (10) and `TRYN_LOGIN_ATTEMPT_WINDOW_MS` (300000) configure the browser session, and `TRYN_SERVE_FRONTEND` (true) controls same-origin asset serving. `TRYN_API_PORT` now falls back to the platform-provided `PORT`, then `4100`.
 
+## Phase 4 security fix 1 — the operational gate fails closed
+
+An instance that cannot *verify* its operational state must not run new work. `createOperationalGate()` in `backend/system/operational-state.js` is the single place that decision is made, and the HTTP routes and the orchestration path both use it, so they can never disagree:
+
+- `ON` (verified) permits new scans and evaluation cycles. The risk gate and the kill switch still decide every individual action.
+- `OFF` (verified) refuses new work with `409 system_off`.
+- Anything else — no store, a store whose read throws, a malformed value or a missing row — refuses new work with `503 operational_state_unavailable`. It is never read as `ON`, never silently initialised, and never published as a verified `OFF`: `GET /api/system/mode` reports `mode: 'UNKNOWN'` with `available: false`/`verified: false`.
+
+The gate is applied at four points, so no path can bypass it: the operator gate first (authentication is never relaxed by an unknown state), then the route gate on `POST /api/scan` and `POST /api/intelligence/evaluate`, then `evaluateLatestScan`/`evaluateCandidate` (a direct in-process call is refused before any candidate, decision or risk assessment), and finally the entry branch itself, which refuses the simulated buy as the last line of defence. Monitoring and the trusted-price close stay available, so an existing paper position keeps its accounting and can still be marked, stopped out or closed — the gate stops new exposure, it never erases, re-prices or fabricates an outcome.
+
+A new installation is a verified `OFF`: migration `0006` seeds the value, so the control has to be turned on deliberately by an authorized operator. A state that was never recorded is *not* a new installation — it is unverifiable, and it fails closed.
+
+`allowUnverifiedOperationalState` is an explicit, construction-time opt-out for library and test contexts that deliberately run without a store. It is not a configuration key, it is never derived from the environment, and it is ignored when `nodeEnv` is `production`, so it cannot become a deployed execution bypass.
+
 ## Simulated accounting convention
 
 The paper account is bookkeeping for a simulation. It starts at `TRYN_PAPER_INITIAL_BALANCE_USD` and every movement is written to an append-only ledger:
@@ -218,7 +232,7 @@ Paper capital is not real money. There is no wallet, custody or settlement, and 
 - The operator gate, like the evaluate guard, is per process and in memory: it protects one instance, and a refused attempt is journaled only when a pipeline (and therefore a journal) is available.
 - Operator control is still one shared credential, now with a browser session in front of it: there is no per-operator identity, scoping or rotation, and a session carries exactly the same authority as the credential itself.
 - The login throttle and the session cleanup are per process and in memory, so they bound one instance rather than a fleet.
-- An application instance constructed without the persisted state (direct programmatic use, as in the tests) reports `UNMANAGED` and is not operationally gated; the server entrypoint always injects the store.
+- The operational gate fails closed (Phase 4 security fix 1). An instance that cannot verify its state — no store, an unreadable store, a malformed value or a missing row — refuses new scans, new evaluation cycles and new paper entries with `503 operational_state_unavailable` and never reports itself as safely `OFF` or as `ON`. The server entrypoint always injects the store; `allowUnverifiedOperationalState` is an explicit, construction-time opt-out for library and test contexts only, is never read from the environment, and is ignored in production.
 - OFF blocks new scans and new evaluation cycles by design while monitoring and closing an already-open paper position stay available, so an open position can still be marked, stopped out or closed at a trusted price while the system is OFF.
 
 ## Phase 4 handoff

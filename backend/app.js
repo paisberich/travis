@@ -11,7 +11,13 @@ const {
   clearSessionCookie,
   readCookie
 } = require('./auth/sessions');
-const { OPERATIONAL_MODES, normalizeOperationalMode } = require('./system/operational-state');
+const {
+  OPERATIONAL_MODES,
+  OPERATIONAL_STATE_UNAVAILABLE,
+  SYSTEM_OFF,
+  normalizeOperationalMode,
+  createOperationalGate
+} = require('./system/operational-state');
 const { resolveFrontendAsset } = require('./frontend/assets');
 
 const PRICE_FAILURE_CODES = new Set([
@@ -71,6 +77,16 @@ function createApp(config = {}) {
   const operatorToken = config.control?.token || config.secrets?.controlToken || '';
   const sessionManager = config.sessionManager || null;
   const operationalState = config.operationalState || null;
+  // The same fail-closed gate the orchestration path uses. Without a persisted store, or with one
+  // that cannot be read, new scans and new evaluation cycles are refused with
+  // `503 operational_state_unavailable` instead of being allowed because the state is unknown.
+  // `allowUnverifiedOperationalState` is a construction-time opt-out for test/library use only; it
+  // is never read from the environment and is ignored in production.
+  const operationalGate = config.operationalGate || createOperationalGate({
+    operationalState,
+    allowUnverifiedOperationalState: config.allowUnverifiedOperationalState === true,
+    nodeEnv: config.nodeEnv
+  });
   app.locals.operatorControl = Object.freeze({
     enabled: Boolean(operatorToken),
     header: OPERATOR_TOKEN_HEADER,
@@ -78,10 +94,13 @@ function createApp(config = {}) {
     sessionCookie: SESSION_COOKIE,
     sessionEndpoint: '/api/auth/session',
     protectedRoutes: OPERATOR_PROTECTED_ROUTES,
+    operationalGateFailClosed: true,
     failClosed: true
   });
   app.locals.sessionManager = sessionManager;
   app.locals.operationalState = operationalState;
+  app.locals.operationalGate = operationalGate;
+  app.locals.allowUnverifiedOperationalState = operationalGate.allowUnverifiedOperationalState === true;
 
   /** True when the request arrived over TLS, directly or through a trusted proxy. */
   function isSecureRequest(req) {
@@ -169,25 +188,40 @@ function createApp(config = {}) {
   }
 
   /**
-   * Operational gate: while the persisted state is OFF no new discovery scan and no new
-   * evaluation cycle may start, so no new paper position can be opened. It is applied after input
-   * validation (a malformed request is a malformed request) and before any provider work or
-   * rate-guard lease. An instance built without a persisted state is unmanaged and is not gated
-   * here; the server entrypoint always injects the store.
+   * Operational gate: no new discovery scan and no new evaluation cycle may start unless the
+   * persisted state verifies as ON, so no new paper position can be opened. It is applied after
+   * the operator gate (authentication is never bypassed by an unknown state) and before input
+   * validation, any provider work and the rate-guard lease.
+   *
+   * Two refusals are possible and they are deliberately different:
+   * - `409 system_off` — the state was read and is OFF. An operator can turn it back on.
+   * - `503 operational_state_unavailable` — there is no persisted state, or it cannot be read or
+   *   parsed. The system cannot verify its own control state, so it refuses new work and says so
+   *   explicitly instead of claiming to be safely OFF.
    */
-  function systemOff(res) {
+  function operationalRefusal(res, decision) {
     const state = operationalState ? operationalState.describe() : null;
-    return res.status(409).json({
-      error: 'system_off',
-      message: 'TRYN is not operational. Turn it on through POST /api/system/mode before starting new scans or evaluations. Open paper positions are unaffected.',
+    if (decision.code === SYSTEM_OFF) {
+      return res.status(409).json({
+        error: SYSTEM_OFF,
+        message: 'TRYN is not operational. Turn it on through POST /api/system/mode before starting new scans or evaluations. Open paper positions are unaffected.',
+        operationalState: state,
+        liveTradingEnabled: false
+      });
+    }
+    return res.status(503).json({
+      error: OPERATIONAL_STATE_UNAVAILABLE,
+      message: 'TRYN cannot verify its operational state, so no new scan, evaluation or paper entry may start. This is not OFF: the state is unknown. Restore the persisted operational state before running new work.',
       operationalState: state,
+      controlAvailable: false,
       liveTradingEnabled: false
     });
   }
 
   function requireOperational(req, res, next) {
-    if (!operationalState || operationalState.isOn()) return next();
-    return systemOff(res);
+    const decision = operationalGate.check();
+    if (decision.allowed) return next();
+    return operationalRefusal(res, decision);
   }
 
   /** Records a refused control attempt. The presented value is never part of the record. */
@@ -265,8 +299,10 @@ function createApp(config = {}) {
       paperTrading: intelligence ? 'paper_only' : 'not-configured',
       monitoring: config.paper?.monitorEnabled === false ? 'disabled' : 'enabled',
       // The persisted operational state is independent of the kill switch and of the system mode:
-      // OFF stops new work, it does not override the risk gate.
-      operational: operationalState ? (operationalState.isOn() ? 'ON' : 'OFF') : 'unmanaged',
+      // OFF stops new work, it does not override the risk gate. `unavailable` means new work is
+      // refused because the state could not be verified; it is never reported as ON or as OFF.
+      operational: operationalState ? (operationalState.isVerifiedOn() ? 'ON' : (operationalState.status().available ? 'OFF' : 'unavailable')) : 'unmanaged',
+      operationalControl: operationalState ? (operationalState.status().available ? 'available' : 'unavailable') : 'unmanaged',
       operationalUpdatedAt: operationalState ? operationalState.get().updatedAt : null,
       sessions: sessionManager ? 'available' : 'not-configured',
       controlSurface: app.locals.operatorControl.enabled ? 'operator_token_required' : 'disabled',
@@ -528,19 +564,30 @@ function createApp(config = {}) {
    * value or any provider key.
    */
   app.get('/api/system/mode', (req, res) => {
+    const gate = operationalGate.check();
     res.json({
       ...(operationalState ? operationalState.describe() : {
         mode: 'UNMANAGED',
         operational: null,
+        available: false,
+        verified: false,
         persisted: false,
         updatedAt: null,
         changedBy: null,
         source: 'unmanaged',
-        reason: null,
-        semantics: 'This instance carries no persisted operational state, so the operational gate does not apply. The server entrypoint always injects the persisted state.',
+        reason: 'no_persisted_operational_state',
+        controlAvailable: false,
+        semantics: 'This instance carries no persisted operational state, so its control state cannot be verified. New scans, evaluation cycles and paper entries are refused with 503 operational_state_unavailable until one is injected. The server entrypoint always injects the persisted state.',
         liveTradingEnabled: false,
         paperTradingOnly: true
       }),
+      controlGate: {
+        decision: gate.decision,
+        allowed: gate.allowed,
+        failClosed: true,
+        unavailableError: OPERATIONAL_STATE_UNAVAILABLE,
+        offError: SYSTEM_OFF
+      },
       authentication: {
         required: true,
         sessionEndpoint: '/api/auth/session',
@@ -702,7 +749,11 @@ function createApp(config = {}) {
     });
   });
 
-  /** Discovery scans only run while TRYN is operational; OFF refuses before any provider work. */
+  /**
+   * Discovery scans only run while TRYN is operational. OFF and an unverifiable state both refuse
+   * before any provider work, and the operator gate runs first so an unknown state never becomes
+   * an unauthenticated control surface.
+   */
   app.post('/api/scan', requireOperator, requireOperational, async (req, res, next) => {
     const scanner = app.locals.marketIntelligence;
     if (!scanner) {

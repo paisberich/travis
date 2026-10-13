@@ -8,6 +8,7 @@ const { normalizeDecision, ALLOWED_DECISIONS } = require('./decision-schema');
 const { createRequestGuard } = require('./rate-limit');
 const { DEFAULT_RISK_LIMITS, EMPTY_PORTFOLIO, createRiskEngine } = require('../risk/engine');
 const { createRiskStateStore } = require('../risk/state-store');
+const { createOperationalGate } = require('../system/operational-state');
 const { createPositionManager, DEFAULT_UNKNOWN_DEPTH_FALLBACK_BPS } = require('../paper/positions');
 const { createPaperAccount } = require('../paper/account');
 const { createTradeJournal, JOURNAL_STAGES } = require('../paper/journal');
@@ -70,6 +71,7 @@ function createIntelligencePipeline({
   priceSource = null,
   account = null,
   operationalState = null,
+  allowUnverifiedOperationalState = false,
   now = Date.now,
   budgetClock = Date.now
 } = {}) {
@@ -77,12 +79,33 @@ function createIntelligencePipeline({
 
   const systemMode = config.systemMode ?? 'PAPER';
 
-  // The persisted operational state (Phase 4) gates new work. It is injected by the server
-  // entrypoint; a pipeline constructed without one is unmanaged and keeps Phase 3 behaviour, so
-  // programmatic and test construction is unchanged. It is deliberately separate from the risk
-  // gate and the kill switch: turning the system ON never bypasses either of them.
-  const operational = operationalState && typeof operationalState.isOn === 'function' ? operationalState : null;
-  const isOperational = () => !operational || operational.isOn();
+  // The persisted operational state (Phase 4) gates new work, and the gate fails closed: new work
+  // is permitted only when a store is present AND verifies as ON. A pipeline constructed without a
+  // store — or holding one that cannot be read — refuses new scans, new evaluation cycles and new
+  // paper entries with `operational_state_unavailable` instead of assuming the system is up.
+  //
+  // `allowUnverifiedOperationalState` is an explicit, construction-time opt-out for library and
+  // test contexts that deliberately run without a store. It is never derived from the environment
+  // and is ignored in production, so it cannot become a deployed execution bypass.
+  //
+  // The gate is deliberately separate from the risk gate and the kill switch: turning the system
+  // ON never bypasses either of them, and neither of them can turn an unknown state into ON.
+  const operationalGate = createOperationalGate({
+    operationalState,
+    allowUnverifiedOperationalState: allowUnverifiedOperationalState === true || config.allowUnverifiedOperationalState === true,
+    nodeEnv: config.nodeEnv
+  });
+  const isOperational = () => operationalGate.isOperational();
+  /** `system_off` for a verified OFF, `operational_state_unavailable` for an unverifiable state. */
+  const operationalBlockCode = () => operationalGate.check().code;
+  /** Published status label: ON / OFF / unavailable when unverifiable / unmanaged when opted out. */
+  const operationalLabel = () => {
+    const decision = operationalGate.check().decision;
+    if (decision === 'on') return 'ON';
+    if (decision === 'off') return 'OFF';
+    if (decision === 'unverified_allowed') return 'unmanaged';
+    return 'unavailable';
+  };
   const riskLimits = { ...DEFAULT_RISK_LIMITS, ...(config.risk ?? {}) };
   const feeBps = config.paper?.feeBps ?? DEFAULT_FEE_BPS;
   const priceMaxAgeMs = config.paper?.priceMaxAgeMs ?? riskLimits.maxDataAgeMs;
@@ -241,6 +264,23 @@ function createIntelligencePipeline({
       throw new TypeError('A normalized market candidate is required for evaluation.');
     }
 
+    // The gate comes first, so a direct call to this exported function cannot start a cycle,
+    // contact a decision provider or reach the risk gate while the operational state is not
+    // verified ON. A caller that bypasses the HTTP route cannot bypass this.
+    const gateDecision = operationalGate.check();
+    if (!gateDecision.allowed) {
+      return {
+        evaluatedAt: new Date(at).toISOString(),
+        tokenAddress: candidate?.token?.address ?? null,
+        symbol: candidate?.token?.symbol ?? null,
+        mode: systemMode,
+        liveTradingEnabled: false,
+        blocked: true,
+        reason: gateDecision.code,
+        execution: { executed: false, reason: gateDecision.code }
+      };
+    }
+
     const vector = extractFeatures(candidate, {
       maxFreshnessMs: config.market?.maxFreshnessMs ?? riskLimits.maxDataAgeMs,
       now: at
@@ -349,10 +389,11 @@ function createIntelligencePipeline({
     }
 
     if (decision.decision === 'BUY') {
-      // Last line of defence for the one action OFF must never allow: a new paper entry. A caller
-      // that reached this point while the state changed to OFF must not open a position.
+      // Last line of defence directly in front of the only action that can create new exposure: a
+      // new paper entry. A caller that reached this point while the state changed to OFF, or became
+      // unverifiable, must not open a position.
       if (!isOperational()) {
-        result.execution = { executed: false, reason: 'system_off' };
+        result.execution = { executed: false, reason: operationalBlockCode() };
         return result;
       }
       const opened = positions.openPosition({
@@ -425,9 +466,9 @@ function createIntelligencePipeline({
    * Bounded monitoring cycle: marks open positions with trusted observations, enforces stop-loss
    * and take-profit, records outcome checkpoints and closes at validated prices only.
    *
-   * Monitoring and closing stay available while the operational state is OFF. OFF stops new work;
-   * it does not freeze already-open positions, so they keep being marked, protected and accounted
-   * for. Nothing here can open a new position.
+   * Monitoring and closing stay available while the operational state is OFF, and while it cannot
+   * be verified either. Both stop new work; neither freezes an already-open position, so it keeps
+   * being marked, protected and accounted for. Nothing here can open a new position.
    *
    * There is no internal timer; a caller (API route now, orchestrator in Phase 4) decides when a
    * cycle runs, and a cycle never exceeds the configured position budget or triggers a new
@@ -563,9 +604,10 @@ function createIntelligencePipeline({
    */
   async function evaluateLatestScan({ limit = 3, at = now(), budgetMs = null } = {}) {
     // An OFF system starts no evaluation cycle at all: no candidate is read, no decision is
-    // recorded and no risk assessment is produced.
+    // recorded and no risk assessment is produced. The same applies when the operational state
+    // cannot be verified, which is reported as `operational_state_unavailable`, never as OFF.
     if (!isOperational()) {
-      return { status: 'blocked', reason: 'system_off', evaluations: [] };
+      return { status: 'blocked', reason: operationalBlockCode(), evaluations: [] };
     }
     if (!marketIntelligence || typeof marketIntelligence.getLatestScan !== 'function') {
       return { status: 'unavailable', reason: 'market_intelligence_not_configured', evaluations: [] };
@@ -653,8 +695,9 @@ function createIntelligencePipeline({
       systemMode,
       liveTradingEnabled: false,
       paperTradingOnly: true,
-      // New work requires ON; the risk gate and the kill switch remain independent authorities.
-      operational: operational ? (operational.isOn() ? 'ON' : 'OFF') : 'unmanaged',
+      // New work requires a verified ON; the risk gate and the kill switch remain independent
+      // authorities. `unavailable` means new work is refused because the state is unknown.
+      operational: operationalLabel(),
       provider: decisionService.provider,
       killSwitch: risk.isKillSwitchEngaged(),
       killSwitchReason: risk.getKillSwitchReason(),

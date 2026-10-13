@@ -81,23 +81,27 @@ not hold it. Instead the operator types it once and the server issues a session:
 The operational state decides whether new work may start. It is persisted in SQLite
 (`system_metadata`, key `operational_state`) by migration `0006-phase4-operational-state`, with an
 append-only audit table `operational_state_events`. A new or unrecorded installation starts **OFF**,
-and the recorded value is restored after a restart. A read that fails or cannot be parsed reports
-OFF with a `stateError`, so the read fails closed.
+and the recorded value is restored after a restart. A read that fails or cannot be parsed is
+*unverifiable*: it is reported as `mode: 'UNKNOWN'` with `available: false` and a `stateError`, and
+new work is refused with `503 operational_state_unavailable`. It is never reported as a verified
+`OFF` and never as `ON`.
 
 | Endpoint | Notes |
 |---|---|
-| `GET /api/system/mode` | Public and read-only: `mode` (`ON`/`OFF`/`UNMANAGED`), `operational`, `persisted`, `updatedAt`, `changedBy`, `source`, `reason`, `semantics`, the `authentication` contract, the five most recent `recentChanges`, and always `liveTradingEnabled: false` |
+| `GET /api/system/mode` | Public and read-only: `mode` (`ON`/`OFF`/`UNKNOWN` when unverifiable/`UNMANAGED` when this instance carries no store), `operational`, `available`, `verified`, `persisted`, `updatedAt`, `changedBy`, `source`, `reason`, `semantics`, the resolved `controlGate` decision, the `authentication` contract, the five most recent `recentChanges`, and always `liveTradingEnabled: false` |
 | `POST /api/system/mode` with `{ mode, reason? }` | Requires operator authority (token header, or session cookie with its CSRF header). `400 invalid_mode` with `allowed: ["ON","OFF"]`, `401 unauthorized`, `403 invalid_csrf`, `503 control_disabled`. Writes the change and its audit row in one transaction |
 
 | Situation | Result |
 |---|---|
 | `POST /api/scan` while OFF | `409 system_off`; no provider request is made |
 | `POST /api/intelligence/evaluate` while OFF | `409 system_off`; no candidate is read, no decision is recorded |
+| `POST /api/scan` or `POST /api/intelligence/evaluate` when the state cannot be verified | `503 operational_state_unavailable`; no provider request is made |
 | New paper entry while OFF | Not possible: discovery and evaluation are the only paths that open a position, and the pipeline refuses the entry as a last line of defence |
 | Already-open paper position while OFF | Left open, untouched and fully accounted for; it is never closed, erased or re-priced. `POST /api/paper/monitor` and the close route stay available so it can still be marked, stopped out or closed at a trusted price |
 | Kill switch or risk gate | Unchanged and independent. Turning the state ON never bypasses either, and an action is still judged by the risk engine alone |
 | `LIVE` mode | Still rejected by the configuration validator; this state is not a path to live execution |
-| No persisted state at all | An instance built without the store reports `UNMANAGED` and is not gated (programmatic/test construction); the server entrypoint always injects it |
+| No persisted state at all (unmanaged instance) | `GET /api/system/mode` reports `UNMANAGED` and new scans/evaluations are refused with `503 operational_state_unavailable`. The server entrypoint always injects the store; only an explicit, test/library-only `allowUnverifiedOperationalState` opt-out (never environmental, ignored in production) restores Phase 3 behaviour |
+| A state that was never recorded, is unreadable or is malformed | Unverifiable, so it fails closed exactly like a missing store: `503 operational_state_unavailable`, `mode: 'UNKNOWN'`. It is never treated as `ON` and never published as a verified `OFF` |
 
 Every authorized change records the previous mode, the new mode, actor, source, reason and
 timestamp. No credential, session value or key is ever written to the audit trail.

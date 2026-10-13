@@ -121,6 +121,7 @@ function clockedPipeline({ db, candidates, configOverrides = {}, extra = {} }) {
   const pipeline = createIntelligencePipeline({
     config,
     db,
+    allowUnverifiedOperationalState: true,
     marketIntelligence: { getLatestScan: () => ({ status: 'ok', scannedAt: new Date(clock).toISOString(), candidates: scanState.candidates }) },
     now,
     ...extra
@@ -146,7 +147,7 @@ function observationFor(tokenAddress, priceUsd, at) {
 test('H-1: the close route ignores a client-supplied exit price', async () => {
   await withDatabase(async (db) => {
     const { pipeline, config } = clockedPipeline({ db, candidates: [makeCandidate()] });
-    const app = createApp({ ...config, db, intelligencePipeline: pipeline });
+    const app = createApp({ ...config, db, intelligencePipeline: pipeline, allowUnverifiedOperationalState: true });
 
     const evaluate = await request(app).post('/api/intelligence/evaluate').set(OPERATOR_HEADER, OPERATOR_TOKEN).send({ limit: 1 });
     const positionId = evaluate.body.evaluations[0].execution.position.id;
@@ -690,7 +691,7 @@ test('M-6: duplicate signals, loss cooldown and kill switch survive a process re
 
   let db = await initializeDatabase(dbPath);
   try {
-    const first = createIntelligencePipeline({ config, db, marketIntelligence });
+    const first = createIntelligencePipeline({ config, db, marketIntelligence, allowUnverifiedOperationalState: true });
     const bought = await first.evaluateLatestScan({ limit: 1 });
     assert.equal(bought.evaluations[0].execution.executed, true);
     const positionId = bought.evaluations[0].execution.position.id;
@@ -700,7 +701,7 @@ test('M-6: duplicate signals, loss cooldown and kill switch survive a process re
     db.close();
     db = await initializeDatabase(dbPath);
 
-    const restarted = createIntelligencePipeline({ config, db, marketIntelligence });
+    const restarted = createIntelligencePipeline({ config, db, marketIntelligence, allowUnverifiedOperationalState: true });
     const state = restarted.risk.getState();
     assert.equal(state.persisted, true);
     assert.equal(state.killSwitch, true, 'the kill switch must survive a restart');
@@ -728,6 +729,7 @@ test('M-6: duplicate signals, loss cooldown and kill switch survive a process re
     const third = createIntelligencePipeline({
       config,
       db,
+      allowUnverifiedOperationalState: true,
       marketIntelligence: { getLatestScan: () => ({ status: 'ok', scannedAt: new Date().toISOString(), candidates: [makeCandidate({ tokenAddress: OTHER_TOKEN_ADDRESS })] }) }
     });
     assert.ok(third.risk.getState().lastLossAt, 'the loss cooldown must survive a restart');
@@ -743,10 +745,10 @@ test('M-6: duplicate signals, loss cooldown and kill switch survive a process re
 test('M-6: a kill switch persisted by an operator overrides the configured default', async () => {
   await withDatabase(async (db) => {
     const quietConfig = createConfig({ TRYN_SYSTEM_MODE: 'PAPER', TRYN_LOG_LEVEL: 'error' });
-    const first = createIntelligencePipeline({ config: quietConfig, db, marketIntelligence: { getLatestScan: () => null } });
+    const first = createIntelligencePipeline({ config: quietConfig, db, allowUnverifiedOperationalState: true, marketIntelligence: { getLatestScan: () => null } });
     first.setKillSwitch(true, { reason: 'operator_halt', actor: 'operator' });
 
-    const second = createIntelligencePipeline({ config: quietConfig, db, marketIntelligence: { getLatestScan: () => null } });
+    const second = createIntelligencePipeline({ config: quietConfig, db, allowUnverifiedOperationalState: true, marketIntelligence: { getLatestScan: () => null } });
     assert.equal(second.getStatus().killSwitch, true);
     assert.equal(second.getStatus().killSwitchReason, 'operator_halt');
   });
@@ -819,8 +821,8 @@ test('M-7: a failing migration rolls back and the schema version is not advanced
 test('M-8: the kill-switch route is disabled without an operator token and rejects a wrong one', async () => {
   await withDatabase(async (db) => {
     const disabledConfig = createConfig({ TRYN_SYSTEM_MODE: 'PAPER', TRYN_LOG_LEVEL: 'error' });
-    const pipeline = createIntelligencePipeline({ config: disabledConfig, db, marketIntelligence: { getLatestScan: () => null } });
-    const disabledApp = createApp({ ...disabledConfig, db, intelligencePipeline: pipeline });
+    const pipeline = createIntelligencePipeline({ config: disabledConfig, db, allowUnverifiedOperationalState: true, marketIntelligence: { getLatestScan: () => null } });
+    const disabledApp = createApp({ ...disabledConfig, db, intelligencePipeline: pipeline, allowUnverifiedOperationalState: true });
 
     const disabled = await request(disabledApp).post('/api/control/kill-switch').send({ engaged: true });
     assert.equal(disabled.status, 503);
@@ -829,8 +831,8 @@ test('M-8: the kill-switch route is disabled without an operator token and rejec
 
     const token = 'operator-token-abcdefghijklmnop';
     const enabledConfig = createConfig({ TRYN_SYSTEM_MODE: 'PAPER', TRYN_LOG_LEVEL: 'error', TRYN_CONTROL_TOKEN: token });
-    const guardedPipeline = createIntelligencePipeline({ config: enabledConfig, db, marketIntelligence: { getLatestScan: () => null } });
-    const app = createApp({ ...enabledConfig, db, intelligencePipeline: guardedPipeline });
+    const guardedPipeline = createIntelligencePipeline({ config: enabledConfig, db, allowUnverifiedOperationalState: true, marketIntelligence: { getLatestScan: () => null } });
+    const app = createApp({ ...enabledConfig, db, intelligencePipeline: guardedPipeline, allowUnverifiedOperationalState: true });
 
     const anonymous = await request(app).post('/api/control/kill-switch').send({ engaged: true });
     assert.equal(anonymous.status, 401);
@@ -916,7 +918,7 @@ test('M-8: the kill switch stays fail-closed when the persistent state cannot be
 test('L-10: the outcomes route works without app.locals.db and never returns an unexpected 500', async () => {
   await withDatabase(async (db) => {
     const { pipeline, config } = clockedPipeline({ db, candidates: [makeCandidate()] });
-    const app = createApp({ ...config, intelligencePipeline: pipeline });
+    const app = createApp({ ...config, intelligencePipeline: pipeline, allowUnverifiedOperationalState: true });
     assert.equal(app.locals.db, null);
 
     const evaluate = await request(app).post('/api/intelligence/evaluate').set(OPERATOR_HEADER, OPERATOR_TOKEN).send({ limit: 1 });
@@ -952,7 +954,7 @@ test('L-10: the outcomes route works without app.locals.db and never returns an 
 test('L-10: closing a position without a trusted price returns 503 with a machine-readable code', async () => {
   await withDatabase(async (db) => {
     const { pipeline, config } = clockedPipeline({ db, candidates: [makeCandidate()] });
-    const app = createApp({ ...config, intelligencePipeline: pipeline });
+    const app = createApp({ ...config, intelligencePipeline: pipeline, allowUnverifiedOperationalState: true });
     const evaluate = await request(app).post('/api/intelligence/evaluate').set(OPERATOR_HEADER, OPERATOR_TOKEN).send({ limit: 1 });
     const positionId = evaluate.body.evaluations[0].execution.position.id;
 

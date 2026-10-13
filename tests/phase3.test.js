@@ -654,6 +654,7 @@ test('pipeline runs a complete paper lifecycle and identifies every journal stag
     const pipeline = createIntelligencePipeline({
       config,
       db,
+      allowUnverifiedOperationalState: true,
       marketIntelligence: fakeMarketIntelligence([makeCandidate()])
     });
 
@@ -725,6 +726,7 @@ test('pipeline refuses to execute when the kill switch is engaged or mode is OFF
     const killed = createIntelligencePipeline({
       config: killedConfig,
       db,
+      allowUnverifiedOperationalState: true,
       marketIntelligence: fakeMarketIntelligence([makeCandidate()])
     });
     const killedResult = await killed.evaluateLatestScan({ limit: 1 });
@@ -738,6 +740,7 @@ test('pipeline refuses to execute when the kill switch is engaged or mode is OFF
     const off = createIntelligencePipeline({
       config: offConfig,
       db,
+      allowUnverifiedOperationalState: true,
       marketIntelligence: fakeMarketIntelligence([makeCandidate()])
     });
     const offResult = await off.evaluateLatestScan({ limit: 1 });
@@ -750,12 +753,12 @@ test('pipeline refuses to execute when the kill switch is engaged or mode is OFF
 test('pipeline reports unavailable market intelligence instead of inventing a scan', async () => {
   await withDatabase(async (db) => {
     const config = createConfig({ TRYN_SYSTEM_MODE: 'PAPER', TRYN_LOG_LEVEL: 'error' });
-    const withoutMarket = createIntelligencePipeline({ config, db });
+    const withoutMarket = createIntelligencePipeline({ config, db, allowUnverifiedOperationalState: true });
     const unavailable = await withoutMarket.evaluateLatestScan();
     assert.equal(unavailable.status, 'unavailable');
     assert.deepEqual(unavailable.evaluations, []);
 
-    const empty = createIntelligencePipeline({ config, db, marketIntelligence: { getLatestScan: () => null } });
+    const empty = createIntelligencePipeline({ config, db, allowUnverifiedOperationalState: true, marketIntelligence: { getLatestScan: () => null } });
     const noScan = await empty.evaluateLatestScan();
     assert.equal(noScan.status, 'no_scan');
     assert.equal(noScan.reason, 'scan_not_run');
@@ -782,8 +785,8 @@ test('paper API exposes simulated data only and enforces bounded, validated requ
   await withDatabase(async (db) => {
     const config = createConfig(operatorConfig({ TRYN_SYSTEM_MODE: 'PAPER', TRYN_LOG_LEVEL: 'error' }));
     const marketIntelligence = fakeMarketIntelligence([makeCandidate()]);
-    const intelligencePipeline = createIntelligencePipeline({ config, db, marketIntelligence });
-    const app = createApp({ ...config, db, marketIntelligence, intelligencePipeline });
+    const intelligencePipeline = createIntelligencePipeline({ config, db, marketIntelligence, allowUnverifiedOperationalState: true });
+    const app = createApp({ ...config, db, marketIntelligence, intelligencePipeline, allowUnverifiedOperationalState: true });
 
     const status = await request(app).get('/api/status');
     assert.equal(status.status, 200);
@@ -856,7 +859,7 @@ test('paper API exposes simulated data only and enforces bounded, validated requ
 
 test('paper API degrades safely when the pipeline is not configured', async () => {
   const config = createConfig(operatorConfig({ TRYN_SYSTEM_MODE: 'PAPER', TRYN_LOG_LEVEL: 'error' }));
-  const app = createApp({ ...config });
+  const app = createApp({ ...config, allowUnverifiedOperationalState: true });
 
   for (const endpoint of ['/api/intelligence/status', '/api/intelligence/decisions', '/api/paper/positions', '/api/paper/journal']) {
     const response = await request(app).get(endpoint);

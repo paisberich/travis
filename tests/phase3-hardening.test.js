@@ -140,6 +140,7 @@ function clockedPipeline({ db, candidates = [makeCandidate()], configOverrides =
   const pipeline = createIntelligencePipeline({
     config,
     db,
+    allowUnverifiedOperationalState: true,
     marketIntelligence: {
       getLatestScan: () => ({ status: 'ok', scannedAt: new Date(clock).toISOString(), candidates: scanState.candidates })
     },
@@ -288,7 +289,7 @@ test('M-9: the exit-depth policy is enforced end to end on the paper close route
       db,
       configOverrides: { TRYN_PAPER_REQUIRE_EXIT_LIQUIDITY: 'true' }
     });
-    const app = createApp({ ...config, db, intelligencePipeline: pipeline });
+    const app = createApp({ ...config, db, intelligencePipeline: pipeline, allowUnverifiedOperationalState: true });
 
     const bought = await pipeline.evaluateLatestScan({ limit: 1 });
     const positionId = bought.evaluations[0].execution.position.id;
@@ -647,6 +648,7 @@ function evaluateApp({ db, configOverrides = {}, extra = {}, guard = null } = {}
     ...clocked.config,
     db,
     intelligencePipeline: clocked.pipeline,
+    allowUnverifiedOperationalState: true,
     ...(guard ? { evaluateGuard: guard } : {})
   });
   return { ...clocked, app };
@@ -759,13 +761,14 @@ test('L-13: an over-budget request returns a machine-readable timeout with a par
     const pipeline = createIntelligencePipeline({
       config,
       db,
+      allowUnverifiedOperationalState: true,
       budgetClock,
       marketIntelligence: {
         scan: async () => { scansTriggered += 1; throw new Error('the evaluate endpoint must never start a scan'); },
         getLatestScan: () => ({ status: 'ok', scannedAt: iso(), candidates })
       }
     });
-    const app = createApp({ ...config, db, intelligencePipeline: pipeline });
+    const app = createApp({ ...config, db, intelligencePipeline: pipeline, allowUnverifiedOperationalState: true });
 
     const response = await withOperator(request(app).post('/api/intelligence/evaluate')).send({ limit: 3 });
     assert.equal(response.status, 504);
@@ -787,9 +790,11 @@ test('L-13: an over-budget request returns a machine-readable timeout with a par
     const zeroApp = createApp({
       ...zeroBudgetConfig,
       db,
+      allowUnverifiedOperationalState: true,
       intelligencePipeline: createIntelligencePipeline({
         config: zeroBudgetConfig,
         db,
+        allowUnverifiedOperationalState: true,
         budgetClock: () => 1_000_000,
         marketIntelligence: { getLatestScan: () => ({ status: 'ok', scannedAt: iso(), candidates }) }
       })

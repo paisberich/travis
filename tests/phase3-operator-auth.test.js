@@ -93,12 +93,13 @@ function harness({ db, operatorToken = OPERATOR_TOKEN, candidates = [makeCandida
     providers: { helius: { enabled: false } },
     snapshots: { getRecentForToken: () => [] }
   };
-  const pipeline = createIntelligencePipeline({ config, db, marketIntelligence });
+  const pipeline = createIntelligencePipeline({ config, db, marketIntelligence, allowUnverifiedOperationalState: true });
   const app = createApp({
     ...config,
     db,
     marketIntelligence,
     intelligencePipeline: pipeline,
+    allowUnverifiedOperationalState: true,
     ...(guard ? { evaluateGuard: guard } : {})
   });
   return { app, pipeline, config, marketIntelligence };

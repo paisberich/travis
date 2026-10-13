@@ -30,7 +30,7 @@ test('health and status endpoints report the safe system state', async () => {
     TRYN_API_PORT: '4100'
   });
 
-  const app = createApp(config);
+  const app = createApp({ ...config, allowUnverifiedOperationalState: true });
   const response = await request(app).get('/api/health');
   assert.equal(response.status, 200);
   assert.equal(response.body.status, 'ok');
