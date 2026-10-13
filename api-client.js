@@ -29,6 +29,10 @@
   // bounds the request further; the render bound keeps a refresh from growing the list forever.
   const SIGNAL_LIMIT = 10;
   const MAX_SIGNAL_ROWS = 10;
+  // How many persisted paper positions the page asks for and renders. The endpoint bounds it
+  // further; the render bound keeps a refresh from growing the list forever.
+  const POSITION_LIMIT = 10;
+  const MAX_POSITION_ROWS = 10;
 
   // Same origin by default; a host page may override before this script loads.
   const API_BASE = '';
@@ -174,6 +178,39 @@
     return request('/api/intelligence/decisions?limit=' + safe);
   }
 
+  /**
+   * Read-only persisted paper positions. Public endpoint; no credentials are involved.
+   *
+   * `GET /api/paper/positions` returns the persisted `paper_positions` rows the backend already
+   * owns: `{ simulated, liveTradingEnabled, openPositions, recentPositions }`. Reading it is
+   * side-effect free: it starts no scan, evaluates nothing, opens no position, closes no position
+   * and contacts no decision provider. The page never calls the routes that do.
+   */
+  function getPaperPositions(limit) {
+    const requested = Number(limit);
+    const safe = Number.isFinite(requested)
+      ? Math.max(1, Math.min(50, Math.floor(requested)))
+      : POSITION_LIMIT;
+    return request('/api/paper/positions?limit=' + safe);
+  }
+
+  /**
+   * Read-only recorded outcome checkpoints of one paper position (an existing endpoint).
+   * A read cannot create, change or close an outcome checkpoint.
+   */
+  function getPositionOutcomes(positionId) {
+    const id = Number(positionId);
+    if (!Number.isInteger(id) || id <= 0) {
+      return Promise.resolve({
+        ok: false,
+        status: 0,
+        data: null,
+        error: { code: 'invalid_position_id', message: 'A numeric paper position id is required.' }
+      });
+    }
+    return request('/api/paper/positions/' + id + '/outcomes');
+  }
+
   function getSession() {
     return request('/api/auth/session');
   }
@@ -236,6 +273,52 @@
     const trimmed = value.trim();
     if (!trimmed) return null;
     return maxLength ? trimmed.slice(0, maxLength) : trimmed;
+  }
+
+  /** A stored number, or null. A stored zero stays zero: it is never shown as "missing". */
+  function finiteOrNull(value) {
+    return Number.isFinite(value) ? Number(value) : null;
+  }
+
+  /** A stored timestamp, or null when it is not a usable date. */
+  function timestampOrNull(value) {
+    return typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : null;
+  }
+
+  /** The first usable timestamp of the candidates, as milliseconds, or NaN. */
+  function firstTimestampMs(values) {
+    for (const value of values) {
+      const parsed = Date.parse(typeof value === 'string' ? value : '');
+      if (Number.isFinite(parsed)) return parsed;
+    }
+    return NaN;
+  }
+
+  /** Fixed-precision decimal with trailing zeros trimmed, and at least `min` decimals. */
+  function decimal(value, { min = 0, max = 6 } = {}) {
+    if (!Number.isFinite(value)) return null;
+    const fixed = value.toFixed(max);
+    const trimmed = fixed.includes('.') ? fixed.replace(/0+$/, '').replace(/\.$/, '') : fixed;
+    if (min === 0) return trimmed;
+    const [whole, fraction = ''] = trimmed.split('.');
+    return whole + '.' + (fraction + '0'.repeat(min)).slice(0, Math.max(min, fraction.length));
+  }
+
+  /** A price as `$` plus up to 8 decimals. `null` stays `null` and is never rendered as zero. */
+  function formatPrice(value) {
+    if (!Number.isFinite(value)) return null;
+    return (value < 0 ? '-' : '') + '$' + decimal(Math.abs(value), { min: 2, max: 8 });
+  }
+
+  /** A USD amount with 2 to 4 decimals, so a small non-zero figure never reads as `$0.00`. */
+  function formatUsd(value) {
+    if (!Number.isFinite(value)) return null;
+    return (value < 0 ? '-' : '') + '$' + decimal(Math.abs(value), { min: 2, max: 4 });
+  }
+
+  /** A token quantity with the 6-decimal precision the backend records. */
+  function formatQuantity(value) {
+    return Number.isFinite(value) ? decimal(value, { min: 0, max: 6 }) : null;
   }
 
   /**
@@ -400,6 +483,197 @@
   }
 
   // ------------------------------------------------------------------
+  // Persisted paper positions -> position rows (pure, DOM-free, unit-testable)
+  //
+  // SOURCE OF TRUTH: the rows returned by `GET /api/paper/positions`, which are the persisted
+  // `paper_positions` rows and nothing else. Every figure is a stored backend value: entry price,
+  // quantity, size, the marked price, the entry fee and the backend's own realized/unrealized P&L.
+  // Nothing is recomputed, defaulted or substituted here, a null price is never turned into zero,
+  // and no value comes from `mock-data.js`.
+  // ------------------------------------------------------------------
+
+  /** Maps one persisted `paper_positions` row, or null when it has no usable id. */
+  function positionRowFrom(record) {
+    if (!record || typeof record !== 'object') return null;
+    const positionId = Number(record.id);
+    if (!Number.isInteger(positionId)) return null;
+
+    const status = textOrNull(record.status, 24);
+    return {
+      positionId,
+      mint: textOrNull(record.tokenAddress, 64),
+      // Only a symbol the record actually stores is used; a mint-only row never gets one invented.
+      symbol: textOrNull(record.symbol, 32),
+      pairAddress: textOrNull(record.pairAddress, 64),
+      status,
+      statusLabel: status ? status.toUpperCase() : 'UNKNOWN',
+      // The backend's own open status; anything else is not treated as open.
+      isOpen: status === 'open',
+      entryPrice: finiteOrNull(record.entryPrice),
+      currentPrice: finiteOrNull(record.currentPrice),
+      exitPrice: finiteOrNull(record.exitPrice),
+      quantity: finiteOrNull(record.quantity),
+      sizeUsd: finiteOrNull(record.sizeUsd),
+      entryFeeUsd: finiteOrNull(record.entryFeeUsd),
+      stopPrice: finiteOrNull(record.stopPrice),
+      targets: (Array.isArray(record.targetPrices) ? record.targetPrices : []).filter((target) => Number.isFinite(target)),
+      unrealizedPnlUsd: finiteOrNull(record.unrealizedPnlUsd),
+      realizedPnlUsd: finiteOrNull(record.realizedPnlUsd),
+      exitReason: textOrNull(record.exitReason, 64),
+      openedAt: timestampOrNull(record.openedAt),
+      closedAt: timestampOrNull(record.closedAt),
+      updatedAt: timestampOrNull(record.updatedAt),
+      simulated: record.simulated === true
+    };
+  }
+
+  /** Open positions first, each group newest first, then by the position's own id. */
+  function comparePositionRows(left, right) {
+    if (Boolean(left && left.isOpen) !== Boolean(right && right.isOpen)) return left.isOpen ? -1 : 1;
+    const leftAt = left && left.openedAt ? Date.parse(left.openedAt) : 0;
+    const rightAt = right && right.openedAt ? Date.parse(right.openedAt) : 0;
+    if (leftAt !== rightAt) return rightAt - leftAt;
+    return Number(right && right.positionId) - Number(left && left.positionId);
+  }
+
+  /**
+   * Merges reads keyed by the position's own id, so refreshing can never show one position twice
+   * and a position that has since been closed updates its row instead of adding a second one.
+   */
+  function mergePositionRows(existing, incoming) {
+    const byId = new Map();
+    for (const row of [].concat(existing || [], incoming || [])) {
+      if (row && Number.isInteger(row.positionId)) byId.set(row.positionId, row);
+    }
+    return Array.from(byId.values()).sort(comparePositionRows).slice(0, MAX_POSITION_ROWS);
+  }
+
+  /**
+   * One row per persisted paper position, newest first and open before closed.
+   *
+   * `openPositions` and `recentPositions` overlap by design (an open position is also recent), so
+   * the two lists are merged by id rather than concatenated. Returns null when the payload is not
+   * the documented response shape, so a caller can tell an unusable response from an empty one.
+   */
+  function positionRowsFrom(payload) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+    if (!Array.isArray(payload.openPositions) || !Array.isArray(payload.recentPositions)) return null;
+
+    const byId = new Map();
+    for (const record of payload.openPositions) {
+      const row = positionRowFrom(record);
+      if (row) byId.set(row.positionId, row);
+    }
+    for (const record of payload.recentPositions) {
+      const row = positionRowFrom(record);
+      // The open list wins for a position that appears in both: it is the same stored row.
+      if (row && !byId.has(row.positionId)) byId.set(row.positionId, row);
+    }
+    return mergePositionRows([], Array.from(byId.values()));
+  }
+
+  /**
+   * The recorded price series of one position: its stored entry fill price plus every checkpoint
+   * whose observation was actually recorded.
+   *
+   * Nothing is interpolated or carried forward. A checkpoint without an observation
+   * (`not_due`, `data_unavailable`, `expired`) carries no price and is skipped, a checkpoint
+   * without a usable time cannot be placed on an axis and is skipped, and fewer than two points
+   * means there is no series to draw.
+   */
+  function positionPriceSeries(position, outcomes) {
+    const points = [];
+    const entryPrice = finiteOrNull(position && position.entryPrice);
+    const openedAtMs = firstTimestampMs([position && position.openedAt]);
+    if (entryPrice !== null && Number.isFinite(openedAtMs)) {
+      points.push({ atMs: openedAtMs, label: 'ENTRY', priceUsd: entryPrice });
+    }
+
+    for (const outcome of Array.isArray(outcomes) ? outcomes : []) {
+      if (!outcome || outcome.status !== 'recorded') continue;
+      const priceUsd = finiteOrNull(outcome.priceUsd);
+      if (priceUsd === null) continue;
+      const checkpoint = Number(outcome.checkpointMinutes);
+      const atMs = firstTimestampMs([outcome.observationAt, outcome.dueAt, outcome.recordedAt]);
+      if (!Number.isFinite(atMs)) continue;
+      points.push({
+        atMs,
+        label: Number.isFinite(checkpoint) ? '+' + checkpoint + 'M' : 'CHECKPOINT',
+        priceUsd
+      });
+    }
+
+    return points.sort((left, right) => left.atMs - right.atMs);
+  }
+
+  /** Attaches the recorded price series (and whether it could be read) to each row. */
+  function withOutcomeSeries(rows, seriesById) {
+    const byId = seriesById instanceof Map ? seriesById : new Map();
+    return (Array.isArray(rows) ? rows : []).map((row) => {
+      const entry = byId.get(row.positionId);
+      return {
+        ...row,
+        series: {
+          ok: Boolean(entry && entry.ok),
+          points: entry && Array.isArray(entry.points) ? entry.points : []
+        }
+      };
+    });
+  }
+
+  function initialPositionsState() {
+    return { phase: 'idle', rows: [], loaded: false, error: null, message: null };
+  }
+
+  /**
+   * Pure reducer for the positions page.
+   *
+   * Invariant: `rows` only ever holds rows mapped from a real backend response, so a failure can
+   * never turn into a mock position. `phase: 'error'` with no rows (a failed read) and
+   * `phase: 'idle'` with no rows (a successful read that found none) are distinct, and the page
+   * renders them differently. Rows already loaded are real persisted positions, so a failed
+   * refresh keeps them and reports the failure instead of blanking the page.
+   */
+  function positionsReducer(state, event) {
+    const current = state || initialPositionsState();
+    const type = event && event.type;
+
+    switch (type) {
+      case 'POSITIONS_LOAD_START':
+        return { ...current, phase: 'loading', message: null };
+
+      case 'POSITIONS_LOAD_OK':
+        return {
+          ...current,
+          phase: 'idle',
+          rows: mergePositionRows(current.rows, event.rows),
+          loaded: true,
+          error: null,
+          message: null
+        };
+
+      case 'POSITIONS_LOAD_FAILED':
+        return {
+          ...current,
+          phase: 'error',
+          error: event.error || 'positions_unavailable',
+          message: event.message || 'The paper positions could not be read.'
+        };
+
+      case 'POSITIONS_INVALID_PAYLOAD':
+        return {
+          ...current,
+          phase: 'error',
+          error: 'invalid_payload',
+          message: 'The backend returned a positions response this page does not understand.'
+        };
+
+      default:
+        return current;
+    }
+  }
+
+  // ------------------------------------------------------------------
   // Power state machine (pure, DOM-free, unit-testable)
   // ------------------------------------------------------------------
 
@@ -497,10 +771,14 @@
     MODES,
     SIGNAL_LIMIT,
     MAX_SIGNAL_ROWS,
+    POSITION_LIMIT,
+    MAX_POSITION_ROWS,
     request,
     getSystemMode,
     setSystemMode,
     getIntelligenceRecords,
+    getPaperPositions,
+    getPositionOutcomes,
     getSession,
     login,
     logout,
@@ -508,11 +786,21 @@
     isSolanaAddress,
     shortMint,
     formatRecordedAt,
+    formatPrice,
+    formatUsd,
+    formatQuantity,
     signalRowsFrom,
     mergeSignalRows,
     compareSignalRows,
     initialSignalsState,
     signalsReducer,
+    positionRowsFrom,
+    mergePositionRows,
+    comparePositionRows,
+    positionPriceSeries,
+    withOutcomeSeries,
+    initialPositionsState,
+    positionsReducer,
     normalizeMode,
     initialPowerState,
     powerReducer,

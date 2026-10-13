@@ -316,6 +316,82 @@ Additional Context
 `README.md` (Phase 4 handoff and known limitations), `docs/frontend-inventory.md`,
 `tests/phase4-home-signals.test.js`.
 
+Handoff ID: HO-004
+
+* Date: 2026-10-13
+* Task ID: COORD-004 (Phase 4 component 3: Positions page on real paper-trading data)
+* From: Buffy (Freebuff agent)
+* To: project owner / next agent working on Phase 4
+* Status: OPEN
+
+Objective
+
+Connect the existing Positions page to the persisted paper-trading positions, read-only, without
+creating, modifying, closing or fabricating anything, without redesigning the page, and at zero
+cost.
+
+Work Completed
+
+* Source of truth (inspected, not assumed): `GET /api/paper/positions` (existing public read-only
+  route) returns `{ simulated, liveTradingEnabled, openPositions, recentPositions }` from the
+  persisted `paper_positions` table, and `GET /api/paper/positions/:positionId/outcomes` returns the
+  recorded checkpoints of one position. No endpoint was added and no backend file was changed.
+* Each card is one persisted position: stored mint, stored symbol (only when the record has one),
+  stored status (OPEN/CLOSED from the record), entry price, quantity, committed notional, marked or
+  exit price, entry fee, unrealized P&L for open rows, realized P&L and exit reason for closed rows,
+  and the opened/closed/updated timestamps. An absent value renders as `—`, never as zero, and no
+  figure is recomputed.
+* The chart is drawn only from recorded outcome checkpoints (the stored entry fill price plus every
+  checkpoint with a real observation). A position without one shows an explicit note instead of a
+  line, and a failed outcomes read is reported as unavailable.
+* Empty, error and unreadable states are distinct; the page never falls back to a mock position
+  (the mock `positions` section was removed from `mock-data.js`), refreshing merges by position id
+  so nothing is duplicated, and the section states whether new positions can be opened at all.
+* Read-only throughout: loading or refreshing the page issues only `GET`s to the two paper routes
+  and the public system-mode read, and a no-mutation test asserts every pipeline table is unchanged.
+
+Files Changed
+
+* `positions.html`, `positions.js`, `style.css`, `api-client.js`, `mock-data.js`
+* `tests/phase4-positions.test.js` (new)
+* `README.md`, `docs/frontend-inventory.md`, `coordination/HANDOFF.md`
+
+Verification
+
+* Checks performed: `npm test` (including the 14 new positions tests),
+  `node scripts/smoke-phase3-hardening.js` and `node scripts/smoke-phase4-state.js`.
+* Actual results: recorded by the coordinator in this component's final report; not restated here.
+* Checks not performed: no live provider call, no deployed-environment test, no browser rendering of
+  the real page (the shipped scripts run against a stub DOM in the tests) and no LIVE-mode run.
+
+Current State
+
+Implemented on `feat/phase4-positions`, branched from `7e35d47` (the component 2 head). `main` is
+untouched, PR #2 stays open and unmerged, and no dependency, credential or paid service was added.
+
+Blockers
+
+None. With a fresh database the page is empty until an operator turns the system ON and a bounded
+evaluation opens a paper position.
+
+Required Next Action
+
+Review the page on a running instance with one open and one closed paper position and confirm each
+card matches its `paper_positions` row.
+
+Acceptance Criteria
+
+* Every displayed value equals the persisted row or the recorded checkpoint it comes from, with
+  simulated P&L labelled as paper and no recomputed or invented figure.
+* Reading or refreshing the page mutates no table and starts no scan, evaluation, provider call,
+  open, close or mark-to-market.
+* The Trades, Wallet and Settings pages are not started in this branch.
+
+Additional Context
+
+`README.md` (Phase 4 handoff and known limitations), `docs/frontend-inventory.md`,
+`tests/phase4-positions.test.js`.
+
 Do not infer that another agent has received or completed work unless that has been verified.
 
 Resolution Rules

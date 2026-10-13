@@ -75,38 +75,11 @@ window.TS_MOCK = {
 
   // ----------------------------------------------------------
   // POSITIONS
+  //
+  // Deliberately absent. The Positions page renders the persisted
+  // paper-trading positions read from the TRYN backend, and no mock
+  // position exists that a failed read could fall back to.
   // ----------------------------------------------------------
-  positions: {
-    list: [
-      {
-        symbol: '$TOKEN',
-        network: 'SOLANA',
-        entry: '$0.00241',
-        current: '$0.00287',
-        size: '$150.00',
-        pnl: '+$28.63',
-        pnlPct: '+19.08%',
-        status: 'MONITORING',
-        negative: false
-      },
-      {
-        symbol: '$TOKEN2',
-        network: 'SOLANA',
-        entry: '$0.0142',
-        current: '$0.0138',
-        size: '$100.00',
-        pnl: '-$2.81',
-        pnlPct: '-2.81%',
-        status: 'MONITORING',
-        negative: true
-      }
-    ],
-    // One intraday price series per position, indexed to match `list`.
-    priceData: [
-      [0.00232, 0.00236, 0.00234, 0.00241, 0.00249, 0.00246, 0.00255, 0.00261, 0.00258, 0.00267, 0.00274, 0.00269, 0.00278, 0.00283, 0.00287],
-      [0.0146, 0.0148, 0.0147, 0.0149, 0.0145, 0.0144, 0.0146, 0.0143, 0.0141, 0.0142, 0.0140, 0.0139, 0.0141, 0.0139, 0.0138]
-    ]
-  },
 
   // ----------------------------------------------------------
   // WALLET
