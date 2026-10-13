@@ -40,6 +40,15 @@ function validateSystemMode(mode) {
 
 const DECISION_PROVIDERS = new Set(['heuristic', 'http']);
 
+function parseChatIds(raw) {
+  // Telegram chat ids are arbitrary integers, so keep them as strings; the comparison layer is
+  // string-based. Empty and malformed values are dropped, never coerced into a false authority.
+  return Array.from(new Set(String(raw || '')
+    .split(',')
+    .map((value) => value.trim())
+    .filter(Boolean)));
+}
+
 function decisionProvider(env) {
   const provider = String(env.TRYN_DECISION_PROVIDER || 'heuristic').trim().toLowerCase();
   if (!DECISION_PROVIDERS.has(provider)) {
@@ -219,6 +228,13 @@ function createConfig(overrides = {}) {
         max: 60 * 60 * 1_000,
         integer: true
       })
+    },
+    telegram: {
+      // Read-only Telegram support is enabled explicitly and independently of all control paths:
+      // it never reaches into the operator token, the risk gate or the kill switch, and it only
+      // ever talks to its own polling data reader (created in `backend/telegram/gateway`).
+      driver: String(env.TRYN_TELEGRAM_DRIVER || 'off').trim().toLowerCase(),
+      operatorChatIds: parseChatIds(env.TRYN_TELEGRAM_CHAT_IDS)
     },
     frontend: {
       // The backend serves the existing TRAVIS SCOTT assets same-origin by default, from an

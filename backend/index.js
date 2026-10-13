@@ -7,6 +7,7 @@ const { createIntelligencePipeline } = require('./intelligence');
 const { createOperationalStateStore } = require('./system/operational-state');
 const { createSessionManager } = require('./auth/sessions');
 const { createWalletReader } = require('./wallet/view');
+const { createTelegramGateway } = require('./telegram/gateway');
 
 async function startServer() {
   const config = createConfig();
@@ -40,9 +41,22 @@ async function startServer() {
   app.locals.db = db;
   app.locals.logger = logger;
 
+  // Read-only Telegram support: enabled only when the operator explicitly sets
+  // TRYN_TELEGRAM_DRIVER=polling AND a token AND an operator chat-id allowlist exist. Gated
+  // separately from every control path, and independently tested (tests/phase5-telegram-*.js).
+  const telegram = createTelegramGateway({
+    appConfig: config,
+    operationalState,
+    intelligencePipeline,
+    walletReader: app.locals.walletReader
+  });
+  app.locals.telegram = telegram;
+  const telegramStart = telegram.startPolling();
+  app.once('close', () => { telegram.stopPolling(); });
+
   app.listen(config.apiPort, () => {
     logger.info(
-      `TRYN running on http://0.0.0.0:${config.apiPort} (mode ${config.systemMode}, operational ${operationalState.describe().mode}, paper only, LIVE disabled)`
+      `TRYN running on http://0.0.0.0:${config.apiPort} (mode ${config.systemMode}, operational ${operationalState.describe().mode}, paper only, LIVE disabled; telegram ${telegramStart.ok ? 'polling started (read-only commands)' : `not started (${telegramStart.reason})`})`
     );
   });
 

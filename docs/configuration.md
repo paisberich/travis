@@ -117,7 +117,7 @@ means the repository has no code path that talks to that service, so nothing can
 | **Solana RPC** | `backend/market/helius.js` — when no Helius endpoint is configured it falls back to a standard JSON-RPC `getTokenSupply` call. | `SOLANA_RPC_URL` | **FREE**. A public RPC endpoint works without a key at low rate. |
 | **Helius** | Same adapter; enables DAS `getAsset` metadata (`useDAS`), otherwise token-supply enrichment only. Optional: failure degrades to a structured warning. | `HELIUS_API_KEY`, `HELIUS_RPC_URL` (either enables DAS), `HELIUS_RATE_LIMIT_MS` | **Free tier available** (no card required). Exact monthly credits and requests-per-second **UNKNOWN — confirm in the Helius dashboard** before relying on it for volume. |
 | **AI model provider** (Gemini key supplied by the operator) | `backend/intelligence/providers.js`: `createHttpDecisionProvider` (provider `http`) and the default offline `heuristic` provider. | `TRYN_DECISION_PROVIDER`, `TRYN_DECISION_API_URL`, `TRYN_DECISION_API_KEY` (falls back to `GEMINI_API_KEY`), `TRYN_DECISION_MODEL`, `TRYN_DECISION_TIMEOUT_MS`, `TRYN_DECISION_MAX_RATIONALE_LENGTH` | **UNKNOWN**. Google publishes no fixed free-tier RPM/RPD; the quota is per project and visible only in AI Studio. The endpoint contract is provider-agnostic, so Gemini or any compatible endpoint can be used. **Zero-cost default:** leave `TRYN_DECISION_PROVIDER=heuristic` — no credential, no network, no spend. |
-| **Telegram** | Bot API: **no adapter yet** (`TELEGRAM_BOT_TOKEN` is read into config but nothing consumes it). Phase 4 adds the integration. | `TELEGRAM_BOT_TOKEN` | **FREE** (Bot API has no fee). A chat/target id variable does not exist yet — Phase 4 must add one. |
+| **Telegram** | **Read-only bot adapter** (`backend/telegram/bot.js`, `backend/telegram/gateway.js`): eight read-only commands over long polling, restricted to the configured operator chat ids. It cannot change state, start work, sign or broadcast, and it is inert unless explicitly enabled. Push notifications are deliberately not implemented (no reliable event bus — follow-up). | `TELEGRAM_BOT_TOKEN` (secret), `TRYN_TELEGRAM_DRIVER`, `TRYN_TELEGRAM_CHAT_IDS` | **FREE** (Bot API has no fee). |
 | **X / Twitter** | **No adapter.** `TWITTER_API_KEY` / `TWITTER_API_SECRET` are placeholders read into config only. | `TWITTER_API_KEY`, `TWITTER_API_SECRET` | **NOT FREE.** X's API requires a paid plan for meaningful read access. Under the zero-cost policy: **do not integrate**; leave the placeholders unset. Zero-cost alternative: none needed — Phase 4 does not require X data. |
 | **Bird** | **No adapter and no environment variable.** | none | **UNKNOWN / ambiguous.** The name maps either to the `bird` npm X/Twitter client (a library, not a service) or to Bird (formerly MessageBird), whose email plan has a free allowance (1,000 emails/month, 50/day, no card) while SMS and WhatsApp are pay-as-you-go. **Do not integrate**; if it is ever needed, confirm the exact product and tier first. |
 | **GNews** | **No adapter and no environment variable.** | none | **Free tier exists** (100 requests/day, 1 request/second, 10 articles per request, 12-hour delay, non-commercial use only). Optional and not required by Phase 4; if used, it must stay inside these limits. |
@@ -248,6 +248,21 @@ The guard is per process and in memory, so it bounds a single instance rather th
 
 The operational state itself has no variable: it is persisted in the database and changed through
 `POST /api/system/mode`, never through the environment.
+
+### Read-only Telegram bot (Phase 5)
+
+| Variable | Default | Notes |
+|---|---|---|
+| `TRYN_TELEGRAM_DRIVER` | `off` | The only value that enables the bot is `polling`. Anything else keeps the integration completely inert (no fetch, no listener). |
+| `TRYN_TELEGRAM_CHAT_IDS` | *(unset)* | Comma-separated numeric chat ids allowed to use the bot. Required when the driver is `polling`: with no allowlist the bot fails closed with `operator_allowlist_missing` and never starts. Not configured ⇒ no fallback identity of any kind. |
+| `TELEGRAM_BOT_TOKEN` | *(unset)* | Bot API secret supplied by the operator; never printed, never echoed into an error or a reply. |
+
+The bot answers only private chats whose numeric id is on the allowlist, and only through the
+read-only commands `/start`, `/help`, `/status`, `/signals`, `/positions`, `/trades`, `/wallet`,
+`/health`. It is wired to the existing read-only accessors only — it cannot change the operational
+state, the risk gate, the kill switch or any position, and it cannot trigger a scan, an evaluation
+or a journal write. An empty, malformed or unreachable data source is reported as unavailable, and
+an unauthorized or unknown message receives a generic rate-limited refusal with no system data.
 
 ## Adding a new integration
 
