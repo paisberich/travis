@@ -33,6 +33,10 @@
   // further; the render bound keeps a refresh from growing the list forever.
   const POSITION_LIMIT = 10;
   const MAX_POSITION_ROWS = 10;
+  // The paper-trading journal is an append-only history. The page asks for the newest entries and
+  // renders a bounded slice of them; the endpoint clamps the request again server-side.
+  const JOURNAL_LIMIT = 50;
+  const MAX_TRADE_ROWS = 30;
 
   // Same origin by default; a host page may override before this script loads.
   const API_BASE = '';
@@ -209,6 +213,23 @@
       });
     }
     return request('/api/paper/positions/' + id + '/outcomes');
+  }
+
+  /**
+   * Read-only persisted paper-trading journal. Public endpoint; no credentials are involved.
+   *
+   * `GET /api/paper/journal` returns the entries the pipeline already appended to the append-only
+   * `trade_journal` table: `{ simulated, liveTradingEnabled, entries }`, newest first. This is the
+   * actual persisted trade-event history (`/api/trades` exists in the backend only as a documented
+   * placeholder and must never be treated as real history). Reading the journal is side-effect
+   * free: it writes nothing, opens or closes nothing, starts no scan and contacts no provider.
+   */
+  function getPaperJournal(limit) {
+    const requested = Number(limit);
+    const safe = Number.isFinite(requested)
+      ? Math.max(1, Math.min(500, Math.floor(requested)))
+      : JOURNAL_LIMIT;
+    return request('/api/paper/journal?limit=' + safe);
   }
 
   function getSession() {
@@ -674,6 +695,149 @@
   }
 
   // ------------------------------------------------------------------
+  // Persisted paper journal -> trade-event rows (pure, DOM-free, unit-testable)
+  //
+  // SOURCE OF TRUTH: the entries returned by `GET /api/paper/journal`, which are the persisted
+  // `trade_journal` rows and nothing else. Every displayed field is copied from a stored row (or
+  // from the payload the stage stored inside that row): the event id, the verbatim stage, the
+  // mint, the position id, the recorded timestamp, a stored summary, and — only where the stage
+  // actually carries them — the fill's side, price, quantity, notional, fee and slippage and a
+  // closure's realized P&L. Nothing is recomputed, aggregated or defaulted, and a value the row
+  // does not store stays absent; the page never counts a win rate from any of this.
+  // ------------------------------------------------------------------
+
+  /** Maps one persisted `trade_journal` row, or null when it has no usable id. */
+  function tradeEventRowFrom(record) {
+    if (!record || typeof record !== 'object') return null;
+    const eventId = Number(record.id);
+    if (!Number.isInteger(eventId)) return null;
+
+    const stage = textOrNull(record.stage, 24);
+    const payload = record.payload && typeof record.payload === 'object' ? record.payload : null;
+    const positionIdRaw = Number(record.positionId);
+    const positionId = Number.isInteger(positionIdRaw) && positionIdRaw > 0 ? positionIdRaw : null;
+
+    // A symbol is shown only when the stored payload actually carries one (the position payload
+    // of an open/close event does); journal rows themselves store no symbol.
+    const recordedPosition = payload && payload.position && typeof payload.position === 'object' ? payload.position : null;
+    const symbol = textOrNull(recordedPosition ? recordedPosition.symbol : null, 32);
+
+    // Fill figures exist only where the stage stored a fill object; nothing is read from stages
+    // that do not carry one.
+    const isFill = Boolean(stage === 'paper_fill' && payload);
+    // Realized P&L exists only where the stage stored a closure figure.
+    const isClosure = Boolean(stage === 'position_closed' && payload);
+
+    return {
+      eventId,
+      mint: textOrNull(record.tokenAddress, 64),
+      stage,
+      event: stage ? stage.toUpperCase() : 'UNKNOWN',
+      positionId,
+      symbol,
+      side: isFill ? textOrNull(payload.side, 8) : null,
+      priceUsd: isFill ? finiteOrNull(payload.priceUsd) : null,
+      quantity: isFill ? finiteOrNull(payload.quantity) : null,
+      notionalUsd: isFill ? finiteOrNull(payload.notionalUsd) : null,
+      entryFeeUsd: isFill ? finiteOrNull(payload.feeUsd) : null,
+      slippageUsd: isFill ? finiteOrNull(payload.slippageUsd) : null,
+      realizedPnlUsd: isClosure ? finiteOrNull(payload.realizedPnlUsd) : null,
+      summary: textOrNull(record.summary, 400),
+      recordedAt: timestampOrNull(record.createdAt)
+    };
+  }
+
+  /** Newest event first: the journal's append order (its own id descending) is authoritative.
+   *  Entries appended in the same evaluation share a millisecond timestamp, so a sort that ties
+   *  on time and falls through to the id could reorder equal-timestamp events arbitrarily; the
+   *  append id is the order the backend itself serves. */
+  function compareTradeRows(left, right) {
+    return Number(right && right.eventId) - Number(left && left.eventId);
+  }
+
+  /**
+   * Merges a refresh into the events already shown, keyed by the journal's own id, so refreshing
+   * can never display the same record twice and no id is invented in the browser to hide one.
+   */
+  function mergeTradeRows(existing, incoming) {
+    const byId = new Map();
+    for (const row of [].concat(existing || [], incoming || [])) {
+      if (row && Number.isInteger(row.eventId)) byId.set(row.eventId, row);
+    }
+    return Array.from(byId.values()).sort(compareTradeRows).slice(0, MAX_TRADE_ROWS);
+  }
+
+  /**
+   * One row per persisted journal entry, newest first.
+   *
+   * Entry and exit are separate rows because `trade_journal` stores them as separate appended
+   * events; nothing here folds one into the other or sums P&L over them. Returns null when the
+   * payload is not the documented response shape, so an unusable response is never "no history".
+   */
+  function tradeRowsFrom(payload) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+    if (!Array.isArray(payload.entries)) return null;
+
+    const rows = [];
+    for (const record of payload.entries) {
+      const row = tradeEventRowFrom(record);
+      if (row) rows.push(row);
+    }
+    return mergeTradeRows([], rows);
+  }
+
+  function initialTradesState() {
+    return { phase: 'idle', rows: [], loaded: false, error: null, message: null };
+  }
+
+  /**
+   * Pure reducer for the trades page.
+   *
+   * Invariant: `rows` only ever holds rows mapped from a real backend response, so a failure can
+   * never turn into a fabricated trade. A failed read with no rows and a successful read that
+   * found none are distinct states, and already-loaded records are real persisted events, so a
+   * failed refresh keeps them and reports the failure instead of blanking the page.
+   */
+  function tradesReducer(state, event) {
+    const current = state || initialTradesState();
+    const type = event && event.type;
+
+    switch (type) {
+      case 'TRADES_LOAD_START':
+        return { ...current, phase: 'loading', message: null };
+
+      case 'TRADES_LOAD_OK':
+        return {
+          ...current,
+          phase: 'idle',
+          rows: mergeTradeRows(current.rows, event.rows),
+          loaded: true,
+          error: null,
+          message: null
+        };
+
+      case 'TRADES_LOAD_FAILED':
+        return {
+          ...current,
+          phase: 'error',
+          error: event.error || 'trade_records_unavailable',
+          message: event.message || 'The paper trade records could not be read.'
+        };
+
+      case 'TRADES_INVALID_PAYLOAD':
+        return {
+          ...current,
+          phase: 'error',
+          error: 'invalid_payload',
+          message: 'The backend returned a trade history response this page does not understand.'
+        };
+
+      default:
+        return current;
+    }
+  }
+
+  // ------------------------------------------------------------------
   // Power state machine (pure, DOM-free, unit-testable)
   // ------------------------------------------------------------------
 
@@ -773,12 +937,15 @@
     MAX_SIGNAL_ROWS,
     POSITION_LIMIT,
     MAX_POSITION_ROWS,
+    JOURNAL_LIMIT,
+    MAX_TRADE_ROWS,
     request,
     getSystemMode,
     setSystemMode,
     getIntelligenceRecords,
     getPaperPositions,
     getPositionOutcomes,
+    getPaperJournal,
     getSession,
     login,
     logout,
@@ -801,6 +968,12 @@
     withOutcomeSeries,
     initialPositionsState,
     positionsReducer,
+    tradeEventRowFrom,
+    compareTradeRows,
+    mergeTradeRows,
+    tradeRowsFrom,
+    initialTradesState,
+    tradesReducer,
     normalizeMode,
     initialPowerState,
     powerReducer,

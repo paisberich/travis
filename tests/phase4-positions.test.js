@@ -728,7 +728,7 @@ test('the positions page keeps its design, navigation and read-only source', asy
   // Navigation and the rest of the page are untouched.
   const nav = html.slice(html.indexOf('<nav'), html.indexOf('</nav>'));
   assert.deepEqual(nav.match(/href="([^"]+)"/g), [
-    'href="index.html"', 'href="live.html"', 'href="positions.html"', 'href="wallet.html"', 'href="settings.html"'
+    'href="index.html"', 'href="live.html"', 'href="trades.html"', 'href="positions.html"', 'href="wallet.html"', 'href="settings.html"'
   ]);
   assert.match(html, /class="wordmark"/);
   assert.equal((html.match(/<nav/g) || []).length, 1);

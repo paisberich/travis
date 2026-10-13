@@ -28,6 +28,7 @@ const FRONTEND_ASSETS = Object.freeze([
   'index.html',
   'live.html',
   'positions.html',
+  'trades.html',
   'wallet.html',
   'settings.html',
   'style.css',
@@ -36,6 +37,7 @@ const FRONTEND_ASSETS = Object.freeze([
   'home.js',
   'live.js',
   'positions.js',
+  'trades.js',
   'settings.js',
   'wallet.js',
   'mock-data.js'

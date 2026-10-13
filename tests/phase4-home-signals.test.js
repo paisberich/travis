@@ -612,8 +612,8 @@ test('the signals section lives on the existing home page and adds no page or na
   assert.equal((html.match(/<nav/g) || []).length, 1);
   const nav = html.slice(html.indexOf('<nav'), html.indexOf('</nav>'));
   assert.deepEqual(nav.match(/href="([^"]+)"/g), [
-    'href="index.html"', 'href="live.html"', 'href="positions.html"', 'href="wallet.html"', 'href="settings.html"'
-  ], 'navigation must not change');
+    'href="index.html"', 'href="live.html"', 'href="trades.html"', 'href="positions.html"', 'href="wallet.html"', 'href="settings.html"'
+  ], 'navigation must not change beyond the trades entry the Phase 4 trades component added');
 
   // The section reads the persisted records endpoint and nothing that starts work.
   const client = fs.readFileSync(path.join(ROOT, 'api-client.js'), 'utf8');

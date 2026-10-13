@@ -783,6 +783,111 @@ button { font-family: inherit; }
 .empty-copy { font-size: 0.78rem; color: var(--text-dim); margin: 0; }
 
 /* ============================================================
+   PAPER TRADES (trades) — read from the journal, never from mock data
+============================================================ */
+.trades-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.trades-head .section-label { margin: 0 0 14px; }
+
+.trades-refresh {
+  background: transparent;
+  border: 1px solid var(--border-strong);
+  color: var(--text-dim);
+  font-size: 0.58rem;
+  letter-spacing: 0.1em;
+  font-weight: 500;
+  padding: 5px 10px;
+  cursor: pointer;
+  transition: color 160ms ease, border-color 160ms ease;
+}
+
+.trades-refresh:hover:not(:disabled) { color: var(--text); border-color: var(--text-dim); }
+.trades-refresh:disabled { color: var(--text-faint); border-color: var(--border); cursor: progress; }
+
+.trades-source {
+  font-size: 0.6rem;
+  letter-spacing: 0.08em;
+  color: var(--text-faint);
+  margin: 0 0 12px;
+}
+
+.trades-note {
+  font-size: 0.68rem;
+  letter-spacing: 0.09em;
+  color: var(--text-faint);
+  margin: 0 0 4px;
+}
+
+.trades-note.is-error { color: var(--text-dim); }
+
+.trades-generation {
+  font-size: 0.62rem;
+  letter-spacing: 0.07em;
+  line-height: 1.5;
+  color: var(--text-faint);
+  margin: 0;
+}
+
+.trades-list {
+  width: 100%;
+  margin-top: 32px;
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  padding-bottom: 32px;
+}
+
+.trade { border: 1px solid var(--border); }
+
+.trade-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 16px 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.trade-token {
+  font-family: var(--font-display);
+  font-weight: 700;
+  font-size: 1.3rem;
+  letter-spacing: 0.01em;
+}
+
+.trade-stage {
+  flex-shrink: 0;
+  font-size: 0.58rem;
+  letter-spacing: 0.12em;
+  font-weight: 500;
+  color: var(--text-dim);
+  border: 1px solid var(--border-strong);
+  padding: 3px 7px;
+}
+
+.trade-mint {
+  font-size: 0.62rem;
+  letter-spacing: 0.02em;
+  color: var(--text-dim);
+  word-break: break-all;
+  margin: 8px 0 0;
+  padding: 0 16px;
+}
+
+.trade-summary {
+  font-size: 0.74rem;
+  line-height: 1.5;
+  color: var(--text-dim);
+  margin: 10px 0 0;
+  padding: 0 16px 12px;
+}
+
+/* ============================================================
    WALLET
 ============================================================ */
 .balance-panel { width: 100%; margin-top: 32px; text-align: center; }
