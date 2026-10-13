@@ -83,34 +83,12 @@ window.TS_MOCK = {
 
   // ----------------------------------------------------------
   // WALLET
+  //
+  // Deliberately absent. The Wallet page renders the configured public
+  // address and the verified SOL balance read through the TRYN backend,
+  // and no mock address, balance, holding or transaction exists that a
+  // failed RPC read could fall back to.
   // ----------------------------------------------------------
-  wallet: {
-    info: {
-      address: '7xK...9P2',
-      fullAddress: '7xKQpN4dY2Wm8FvR3eLh1jTz6cB9sA5uD0nGxYt9P2',
-      network: 'SOLANA',
-      status: 'CONNECTED'
-    },
-    balance: {
-      total: '$1,024.50',
-      available: '$874.50',
-      inPositions: '$150.00'
-    },
-    performance: [
-      { label: 'TODAY', amount: '+$24.50', pct: '+2.45%' },
-      { label: 'THIS WEEK', amount: '+$86.20', pct: '+8.62%' },
-      { label: 'TOTAL', amount: '+$124.50', pct: '+12.45%' }
-    ],
-    allocation: [
-      { label: 'AVAILABLE', value: '$874.50' },
-      { label: 'ACTIVE POSITIONS', value: '$150.00' },
-      { label: 'RESERVED', value: '$0.00' }
-    ],
-    // 7-day mock equity curve.
-    balanceHistory: [
-      900.00, 912.40, 905.10, 928.30, 941.00, 962.80, 955.40, 978.20, 994.60, 1012.10, 1000.00, 1024.50
-    ]
-  },
 
   // ----------------------------------------------------------
   // SETTINGS

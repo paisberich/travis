@@ -888,6 +888,56 @@ button { font-family: inherit; }
 }
 
 /* ============================================================
+   WALLET — read from the backend, never from mock data
+============================================================ */
+.wallet-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.wallet-head .section-label { margin: 0 0 14px; }
+
+.wallet-refresh {
+  background: transparent;
+  border: 1px solid var(--border-strong);
+  color: var(--text-dim);
+  font-size: 0.58rem;
+  letter-spacing: 0.1em;
+  font-weight: 500;
+  padding: 5px 10px;
+  cursor: pointer;
+  transition: color 160ms ease, border-color 160ms ease;
+}
+
+.wallet-refresh:hover:not(:disabled) { color: var(--text); border-color: var(--text-dim); }
+.wallet-refresh:disabled { color: var(--text-faint); border-color: var(--border); cursor: progress; }
+
+.wallet-source {
+  font-size: 0.6rem;
+  letter-spacing: 0.08em;
+  color: var(--text-faint);
+  margin: 0 0 12px;
+}
+
+.wallet-note {
+  font-size: 0.68rem;
+  letter-spacing: 0.09em;
+  color: var(--text-faint);
+  margin: 0;
+}
+
+.wallet-note.is-error { color: var(--text-dim); }
+
+.wallet-balance-note {
+  font-size: 0.6rem;
+  letter-spacing: 0.08em;
+  color: var(--text-faint);
+  margin: 10px 0 0;
+}
+
+/* ============================================================
    WALLET
 ============================================================ */
 .balance-panel { width: 100%; margin-top: 32px; text-align: center; }

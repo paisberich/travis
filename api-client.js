@@ -232,6 +232,18 @@
     return request('/api/paper/journal?limit=' + safe);
   }
 
+  /**
+   * Read-only wallet view. Public endpoint; no credentials are involved.
+   *
+   * `GET /api/wallet` returns `{ simulated, liveTradingEnabled, wallet }` where `wallet` carries
+   * the configured public address and either a verified SOL balance or an explicit reason (no
+   * configured address, no configured RPC, or a failed RPC read). Reading it performs one
+   * `getBalance` round trip and writes nothing. The page never calls any write-capable route.
+   */
+  function getWallet() {
+    return request('/api/wallet');
+  }
+
   function getSession() {
     return request('/api/auth/session');
   }
@@ -838,6 +850,103 @@
   }
 
   // ------------------------------------------------------------------
+  // Wallet view -> wallet rows (pure, DOM-free, unit-testable)
+  //
+  // SOURCE OF TRUTH: the `wallet` object returned by `GET /api/wallet`, which is the backend's
+  // validated view of the configured public address and an RPC `getBalance` answer (or an
+  // explicit failure reason). Nothing is recomputed, capped or defaulted here: an unavailable
+  // balance stays unavailable, a verified zero stays a verified zero, and the balance the page  // shows is only ever one the RPC actually answered with. Token holdings are declared
+  // unsupported by the backend and are never fabricated from anything else.
+  // ------------------------------------------------------------------
+
+  /**
+   * Maps the backend wallet payload, or null when the payload is not the documented shape.
+   * The public address is public information; it is kept in full for the copy button and the
+   * page truncates it for display.
+   */
+  function walletViewFrom(payload) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+    const wallet = payload.wallet && typeof payload.wallet === 'object' ? payload.wallet : null;
+    if (!wallet || typeof wallet !== 'object') return null;
+    if (typeof wallet.available !== 'boolean') return null;
+
+    // A balance exists only where the backend actually verified one; a failed wallet's balance
+    // (if any malformed body carried one) can never render as a fabricated 0 on this page.
+    const balanceObject = wallet.available === true && wallet.balance && typeof wallet.balance === 'object'
+      ? wallet.balance
+      : null;
+    return {
+      available: wallet.available,
+      reason: textOrNull(wallet.reason, 48),
+      address: textOrNull(wallet.address, 64),
+      network: textOrNull(wallet.network, 32),
+      source: textOrNull(wallet.source, 32),
+      balanceValue: balanceObject && Number.isFinite(balanceObject.value) ? Number(balanceObject.value) : null,
+      balanceSymbol: balanceObject ? textOrNull(balanceObject.symbol, 8) : null,
+      balanceVerified: balanceObject ? balanceObject.verified === true : false,
+      tokens: wallet.tokens && typeof wallet.tokens === 'object'
+        ? {
+            supported: wallet.tokens.supported === true,
+            reason: textOrNull(wallet.tokens.reason, 64)
+          }
+        : { supported: false, reason: 'the backend sent no token information' },
+      retrievedAt: timestampOrNull(wallet.retrievedAt),
+      liveTradingEnabled: payload.liveTradingEnabled === false ? false : true,
+      simulated: payload.simulated === true
+    };
+  }
+
+  function initialWalletState() {
+    return { phase: 'idle', data: null, loaded: false, error: null, message: null };
+  }
+
+  /**
+   * Pure reducer for the wallet page.
+   *
+   * Invariant: `data` is set only from a real backend response, so a failed read can never turn
+   * into a fabricated balance or holdings. A failed read keeps the previously verified view
+   * and reports the failure, so refreshing cannot blank a real figure or imply a zero.
+   */
+  function walletReducer(state, event) {
+    const current = state || initialWalletState();
+    const type = event && event.type;
+
+    switch (type) {
+      case 'WALLET_LOAD_START':
+        return { ...current, phase: 'loading', message: null };
+
+      case 'WALLET_LOAD_OK':
+        return {
+          ...current,
+          phase: 'idle',
+          data: event.data,
+          loaded: true,
+          error: null,
+          message: null
+        };
+
+      case 'WALLET_LOAD_FAILED':
+        return {
+          ...current,
+          phase: 'error',
+          error: event.error || 'wallet_unavailable',
+          message: event.message || 'The wallet information could not be read.'
+        };
+
+      case 'WALLET_INVALID_PAYLOAD':
+        return {
+          ...current,
+          phase: 'error',
+          error: 'invalid_payload',
+          message: 'The backend returned a wallet response this page does not understand.'
+        };
+
+      default:
+        return current;
+    }
+  }
+
+  // ------------------------------------------------------------------
   // Power state machine (pure, DOM-free, unit-testable)
   // ------------------------------------------------------------------
 
@@ -946,6 +1055,7 @@
     getPaperPositions,
     getPositionOutcomes,
     getPaperJournal,
+    getWallet,
     getSession,
     login,
     logout,
@@ -974,6 +1084,9 @@
     tradeRowsFrom,
     initialTradesState,
     tradesReducer,
+    walletViewFrom,
+    initialWalletState,
+    walletReducer,
     normalizeMode,
     initialPowerState,
     powerReducer,

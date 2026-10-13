@@ -6,6 +6,7 @@ const { createMarketIntelligence } = require('./market');
 const { createIntelligencePipeline } = require('./intelligence');
 const { createOperationalStateStore } = require('./system/operational-state');
 const { createSessionManager } = require('./auth/sessions');
+const { createWalletReader } = require('./wallet/view');
 
 async function startServer() {
   const config = createConfig();
@@ -32,7 +33,8 @@ async function startServer() {
     marketIntelligence,
     intelligencePipeline,
     operationalState,
-    sessionManager
+    sessionManager,
+    walletReader: createWalletReader({ secrets: config.secrets })
   });
 
   app.locals.db = db;

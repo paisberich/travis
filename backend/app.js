@@ -19,6 +19,7 @@ const {
   createOperationalGate
 } = require('./system/operational-state');
 const { resolveFrontendAsset } = require('./frontend/assets');
+const { createWalletReader } = require('./wallet/view');
 
 const PRICE_FAILURE_CODES = new Set([
   'price_unavailable',
@@ -71,6 +72,8 @@ function createApp(config = {}) {
   app.locals.marketIntelligence = config.marketIntelligence || null;
   app.locals.intelligencePipeline = config.intelligencePipeline || null;
   app.locals.db = config.db || null;
+  // Read-only wallet reader; constructible here so tests can inject a stub.
+  app.locals.walletReader = config.walletReader || (config.secrets ? createWalletReader({ secrets: config.secrets }) : null);
 
   // Single shared operator credential for this phase. It is read from configuration only, is
   // never serialized into a response and is never written to the journal.
@@ -810,7 +813,6 @@ function createApp(config = {}) {
     '/api/signals',
     '/api/positions',
     '/api/trades',
-    '/api/wallet',
     '/api/settings',
     '/api/control'
   ];
@@ -827,6 +829,36 @@ function createApp(config = {}) {
     });
   });
 
+  /**
+   * Read-only wallet view (Phase 4, component 5).
+   *
+   * The only wallet data this system can expose without a key-management flow: the configured
+   * public address and a verified public SOL balance read from the operator's own configured
+   * RPC endpoint. The route itself is a single JSON-RPC `getBalance` read; it writes nothing,
+   * starts no scan, evaluates nothing, moves no position, journals nothing and cannot sign or
+   * broadcast anything. The reader fails closed: a missing public address or a missing RPC
+   * configuration is an explicit reason, an RPC failure is never a zero balance, and no
+   * secret, endpoint URL or provider error detail ever reaches the response.
+   */
+  app.get('/api/wallet', async (req, res, next) => {
+    const walletReader = app.locals.walletReader || null;
+    if (!walletReader) {
+      return res.status(503).json({
+        error: 'wallet_reader_unavailable',
+        message: 'The wallet reader is not configured on this instance.',
+        simulated: true,
+        liveTradingEnabled: false
+      });
+    }
+    try {
+      const wallet = await walletReader.getWalletView();
+      return res.json({ simulated: true, liveTradingEnabled: false, wallet });
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  /** The placeholder list no longer includes /api/wallet: it is a real read-only route now. */
   /**
    * Same-origin serving of the existing TRAVIS SCOTT assets, from an explicit allowlist.
    * Registered after the API routes and before the 404 handler, so an API path can never be

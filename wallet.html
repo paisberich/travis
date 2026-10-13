@@ -16,73 +16,55 @@
   <header class="header">
     <h1 class="wordmark">TRAVIS SCOTT</h1>
     <p class="header-sub">WALLET</p>
-    <div class="header-status">
-      <span class="status-dot is-live"></span>
-      <span class="header-status-text" id="walletStatusText">CONNECTED</span>
-    </div>
+    <p class="header-count" id="headerCount">—</p>
   </header>
 
-  <section class="balance-panel" aria-label="Total balance">
-    <p class="balance-label">TOTAL BALANCE</p>
-    <p class="balance-value" id="totalBalance">$0.00</p>
-    <div class="balance-split">
-      <div class="balance-split-item">
-        <p class="balance-split-label">AVAILABLE</p>
-        <p class="balance-split-value" id="availableBalance">$0.00</p>
-      </div>
-      <div class="balance-split-item">
-        <p class="balance-split-label">IN POSITIONS</p>
-        <p class="balance-split-value" id="inPositionsBalance">$0.00</p>
-      </div>
+  <section class="section" aria-label="Paper wallet information">
+    <div class="wallet-head">
+      <p class="section-label">SIMULATED · NOT REAL MONEY</p>
+      <button class="wallet-refresh" id="walletRefresh" type="button" aria-busy="false">REFRESH</button>
     </div>
+    <p class="wallet-source">SOURCE · TRYN /api/wallet · READ ONLY · NO SIGNING, NO TRANSFERS</p>
+    <p class="wallet-note" id="walletNote" role="status" aria-live="polite">LOADING WALLET INFORMATION…</p>
   </section>
 
-  <section class="section" aria-label="Performance">
-    <p class="section-label">PERFORMANCE</p>
-    <div class="performance-panel" id="performancePanel"></div>
-  </section>
-
-  <section class="section" aria-label="Balance chart">
-    <div class="chart-panel">
-      <div class="chart-svg-wrap">
-        <svg id="balanceChart" viewBox="0 0 400 110" preserveAspectRatio="none" role="img" aria-label="Simulated balance movement"></svg>
-      </div>
-      <div class="chart-time-labels">
-        <span>-6D</span>
-        <span>-5D</span>
-        <span>-4D</span>
-        <span>-3D</span>
-        <span>-2D</span>
-        <span>-1D</span>
-        <span>TODAY</span>
-      </div>
-    </div>
+  <section class="balance-panel" aria-label="Verified SOL balance">
+    <p class="balance-label">SOL BALANCE</p>
+    <p class="balance-value" id="solBalance">—</p>
+    <p class="wallet-balance-note" id="balanceNote">CHECKING THE CONFIGURED WALLET…</p>
   </section>
 
   <section class="section" aria-label="Wallet information">
     <p class="section-label">WALLET</p>
     <div class="wallet-panel">
       <div class="wallet-row">
-        <span class="wallet-label">ADDRESS</span>
+        <span class="wallet-label">PUBLIC ADDRESS</span>
         <div class="wallet-address-value">
-          <span class="wallet-address" id="walletAddress">7xK...9P2</span>
+          <span class="wallet-address" id="walletAddress">—</span>
           <button class="copy-btn" id="copyBtn">COPY</button>
         </div>
       </div>
       <div class="wallet-row">
         <span class="wallet-label">NETWORK</span>
-        <span class="wallet-value" id="walletNetwork">SOLANA</span>
+        <span class="wallet-value" id="walletNetwork">—</span>
       </div>
       <div class="wallet-row">
-        <span class="wallet-label">STATUS</span>
-        <span class="wallet-value" id="walletStatusValue">CONNECTED</span>
+        <span class="wallet-label">BALANCE SOURCE</span>
+        <span class="wallet-value" id="walletSource">—</span>
+      </div>
+      <div class="wallet-row">
+        <span class="wallet-label">RETRIEVED AT</span>
+        <span class="wallet-value" id="walletRetrieved">—</span>
+      </div>
+      <div class="wallet-row">
+        <span class="wallet-label">TOKEN HOLDINGS</span>
+        <span class="wallet-value" id="walletTokens">NOT SUPPORTED YET</span>
+      </div>
+      <div class="wallet-row">
+        <span class="wallet-label">TRADING</span>
+        <span class="wallet-value" id="walletTrading">PAPER ONLY · LIVE DISABLED</span>
       </div>
     </div>
-  </section>
-
-  <section class="section" aria-label="Capital allocation">
-    <p class="section-label">CAPITAL ALLOCATION</p>
-    <div class="wallet-panel" id="allocationPanel"></div>
   </section>
 
   <div class="bottom-spacer"></div>
@@ -99,8 +81,8 @@
   </div>
 </nav>
 
-<script src="mock-data.js"></script>
 <script src="app.js"></script>
+<script src="api-client.js"></script>
 <script src="wallet.js"></script>
 </body>
 </html>
