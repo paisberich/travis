@@ -269,6 +269,19 @@ function createApp(config = {}) {
     next();
   });
 
+  /**
+   * Read-surface registry (Phase 5, component 4).
+   *
+   * Every public read handler is registered through this helper so that the exact same
+   * function can be mounted a second time behind the Mini App bearer session. The public
+   * route keeps its existing contract for the web dashboard; no business logic is copied.
+   */
+  const readHandlers = Object.create(null);
+  function mountRead(name, path, handler) {
+    readHandlers[name] = handler;
+    app.get(path, handler);
+  }
+
   app.get('/api', (req, res) => {
     res.json({
       name: 'TRYN',
@@ -290,7 +303,7 @@ function createApp(config = {}) {
     });
   });
 
-  app.get('/api/version', (req, res) => {
+  mountRead('readVersion', '/api/version', (req, res) => {
     res.json({
       name: 'TRYN',
       version: pkg.version,
@@ -300,7 +313,7 @@ function createApp(config = {}) {
     });
   });
 
-  app.get('/api/status', (req, res) => {
+  mountRead('readStatus', '/api/status', (req, res) => {
     const intelligence = app.locals.intelligencePipeline;
     res.json({
       systemMode: config.systemMode || 'PAPER',
@@ -340,7 +353,7 @@ function createApp(config = {}) {
     });
   }
 
-  app.get('/api/intelligence/status', (req, res) => {
+  mountRead('readIntelligenceStatus', '/api/intelligence/status', (req, res) => {
     const intelligence = app.locals.intelligencePipeline;
     if (!intelligence) return intelligenceUnavailable(res);
     return res.json({
@@ -351,7 +364,7 @@ function createApp(config = {}) {
     });
   });
 
-  app.get('/api/intelligence/decisions', (req, res) => {
+  mountRead('readIntelligenceDecisions', '/api/intelligence/decisions', (req, res) => {
     const intelligence = app.locals.intelligencePipeline;
     if (!intelligence) return intelligenceUnavailable(res);
     const limit = Number(req.query.limit ?? 20);
@@ -438,7 +451,7 @@ function createApp(config = {}) {
     }
   });
 
-  app.get('/api/paper/positions', (req, res) => {
+  mountRead('readPaperPositions', '/api/paper/positions', (req, res) => {
     const intelligence = app.locals.intelligencePipeline;
     if (!intelligence) return intelligenceUnavailable(res);
     const requestedLimit = Number(req.query.limit ?? 50);
@@ -451,7 +464,7 @@ function createApp(config = {}) {
     });
   });
 
-  app.get('/api/paper/positions/:positionId/outcomes', (req, res) => {
+  mountRead('readPositionOutcomes', '/api/paper/positions/:positionId/outcomes', (req, res) => {
     const intelligence = app.locals.intelligencePipeline;
     if (!intelligence) return intelligenceUnavailable(res);
     const positionId = Number(req.params.positionId);
@@ -467,7 +480,7 @@ function createApp(config = {}) {
     });
   });
 
-  app.get('/api/paper/journal', (req, res) => {
+  mountRead('readPaperJournal', '/api/paper/journal', (req, res) => {
     const intelligence = app.locals.intelligencePipeline;
     if (!intelligence) return intelligenceUnavailable(res);
     const requestedLimit = Number(req.query.limit ?? 50);
@@ -580,7 +593,7 @@ function createApp(config = {}) {
    * and because the state is not a secret. It never contains the operator credential, a session
    * value or any provider key.
    */
-  app.get('/api/system/mode', (req, res) => {
+  mountRead('readSystemMode', '/api/system/mode', (req, res) => {
     const gate = operationalGate.check();
     res.json({
       ...(operationalState ? operationalState.describe() : {
@@ -856,7 +869,7 @@ function createApp(config = {}) {
     }
   });
 
-  app.get('/api/market/status', (req, res) => {
+  mountRead('readMarketStatus', '/api/market/status', (req, res) => {
     const service = app.locals.marketIntelligence;
     res.json({
       phase: 3,
@@ -957,7 +970,7 @@ function createApp(config = {}) {
    * configuration is an explicit reason, an RPC failure is never a zero balance, and no
    * secret, endpoint URL or provider error detail ever reaches the response.
    */
-  app.get('/api/wallet', async (req, res, next) => {
+  mountRead('readWallet', '/api/wallet', async (req, res, next) => {
     const walletReader = app.locals.walletReader || null;
     if (!walletReader) {
       return res.status(503).json({
@@ -976,6 +989,75 @@ function createApp(config = {}) {
   });
 
   /** The placeholder list no longer includes /api/wallet: it is a real read-only route now. */
+  // ------------------------------------------------------------------
+  // Mini App protected read surface (Phase 5, component 4)
+  //
+  // Every Mini App data read is served by these routes only: each one requires a valid
+  // Mini App bearer session (verified against the database on every request) before the
+  // shared read handler runs. The handlers above are reused verbatim, so the response
+  // contracts are identical to the public dashboard reads. The public routes keep their
+  // exact behavior for the web dashboard; Mini App sessions authorize nothing else.
+  // ------------------------------------------------------------------
+
+  /**
+   * Uniform, non-revealing refusal for the Mini App read surface. Missing, malformed,
+   * unknown, expired, revoked, and store-unavailable sessions all fail identically, so
+   * the response cannot be used to probe for valid users or tokens. Never echoes the
+   * presented credential.
+   */
+  function miniAppUnauthorized(res) {
+    return res.status(401).json({
+      error: 'miniapp_unauthorized',
+      message: 'A valid Mini App session is required.',
+      liveTradingEnabled: false
+    });
+  }
+
+  /**
+   * Mini App bearer-session gate for read-only data.
+   *
+   * Accepts only the documented `Authorization: Bearer <opaque token>` form. The raw
+   * token is verified through the same Mini App session store that issued it (same
+   * SHA-256 digest, same expiry and revocation checks, evaluated on every request),
+   * so no new session format, signing algorithm, or store is introduced. The token is
+   * never logged, echoed, or attached to anything persisted.
+   */
+  function requireMiniAppSession(req, res, next) {
+    const sessions = app.locals.miniAppSessions;
+    const header = req.get('authorization');
+    const match = typeof header === 'string' ? header.match(/^Bearer ([A-Za-z0-9_-]+)$/) : null;
+    if (!sessions || !match) {
+      return miniAppUnauthorized(res);
+    }
+    let verified = { ok: false };
+    try {
+      verified = sessions.verify(match[1]);
+    } catch {
+      // Fail closed like any other refusal; no error detail is returned.
+    }
+    if (!verified.ok) {
+      return miniAppUnauthorized(res);
+    }
+    req.miniAppSession = verified.session;
+    return next();
+  }
+
+  const MINIAPP_PREFIX = '/api/telegram/miniapp';
+  for (const [name, readPath] of [
+    ['readVersion', '/version'],
+    ['readStatus', '/status'],
+    ['readIntelligenceStatus', '/intelligence/status'],
+    ['readIntelligenceDecisions', '/intelligence/decisions'],
+    ['readPaperPositions', '/paper/positions'],
+    ['readPositionOutcomes', '/paper/positions/:positionId/outcomes'],
+    ['readPaperJournal', '/paper/journal'],
+    ['readSystemMode', '/system/mode'],
+    ['readMarketStatus', '/market/status'],
+    ['readWallet', '/wallet']
+  ]) {
+    app.get(`${MINIAPP_PREFIX}${readPath}`, requireMiniAppSession, readHandlers[name]);
+  }
+
   /**
    * Same-origin serving of the existing TRAVIS SCOTT assets, from an explicit allowlist.
    * Registered after the API routes and before the 404 handler, so an API path can never be

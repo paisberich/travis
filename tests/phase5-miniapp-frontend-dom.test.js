@@ -241,17 +241,17 @@ function fixtureRouter(overrides = {}) {
       authenticated: true, readOnly: true, tokenType: 'bearer',
       token: BEARER_TOKEN, expiresAt: '2026-01-01T00:15:00.000Z', liveTradingEnabled: false
     }),
-    '/api/system/mode': json(200, MODE_PAYLOAD),
-    '/api/status': json(200, STATUS_PAYLOAD),
-    '/api/intelligence/decisions?limit=3': json(200, RECORDS_PAYLOAD),
-    '/api/intelligence/decisions?limit=10': json(200, RECORDS_PAYLOAD),
-    '/api/paper/positions?limit=10': json(200, POSITIONS_PAYLOAD),
-    '/api/paper/positions/1/outcomes': json(200, OUTCOMES_PAYLOAD),
-    '/api/paper/journal?limit=50': json(200, JOURNAL_PAYLOAD),
-    '/api/wallet': json(200, WALLET_VERIFIED),
-    '/api/intelligence/status': json(200, INTELLIGENCE_PAYLOAD),
-    '/api/version': json(200, VERSION_PAYLOAD),
-    '/api/market/status': json(200, MARKET_PAYLOAD),
+    '/api/telegram/miniapp/system/mode': json(200, MODE_PAYLOAD),
+    '/api/telegram/miniapp/status': json(200, STATUS_PAYLOAD),
+    '/api/telegram/miniapp/intelligence/decisions?limit=3': json(200, RECORDS_PAYLOAD),
+    '/api/telegram/miniapp/intelligence/decisions?limit=10': json(200, RECORDS_PAYLOAD),
+    '/api/telegram/miniapp/paper/positions?limit=10': json(200, POSITIONS_PAYLOAD),
+    '/api/telegram/miniapp/paper/positions/1/outcomes': json(200, OUTCOMES_PAYLOAD),
+    '/api/telegram/miniapp/paper/journal?limit=50': json(200, JOURNAL_PAYLOAD),
+    '/api/telegram/miniapp/wallet': json(200, WALLET_VERIFIED),
+    '/api/telegram/miniapp/intelligence/status': json(200, INTELLIGENCE_PAYLOAD),
+    '/api/telegram/miniapp/version': json(200, VERSION_PAYLOAD),
+    '/api/telegram/miniapp/market/status': json(200, MARKET_PAYLOAD),
     ...overrides
   };
   return async (call) => {
@@ -306,9 +306,9 @@ test('a successful exchange sends raw initData, then loads home data with the be
     assert.equal(read.init.headers.authorization, 'Bearer ' + BEARER_TOKEN);
   }
   assert.deepEqual(reads.map((call) => call.url).sort(), [
-    '/api/intelligence/decisions?limit=3',
-    '/api/status',
-    '/api/system/mode'
+    '/api/telegram/miniapp/intelligence/decisions?limit=3',
+    '/api/telegram/miniapp/status',
+    '/api/telegram/miniapp/system/mode'
   ]);
 
   // The gate is gone and home shows real backend values.
@@ -392,18 +392,30 @@ test('all six surfaces read their real endpoints and no placeholder or write rou
 
   const urls = ui.calls.map((call) => call.url);
   for (const expected of [
-    '/api/system/mode', '/api/status',
-    '/api/intelligence/decisions?limit=3', '/api/intelligence/decisions?limit=10',
-    '/api/paper/positions?limit=10', '/api/paper/positions/1/outcomes',
-    '/api/paper/journal?limit=50', '/api/wallet',
-    '/api/intelligence/status', '/api/version', '/api/market/status'
+    '/api/telegram/miniapp/system/mode', '/api/telegram/miniapp/status',
+    '/api/telegram/miniapp/intelligence/decisions?limit=3', '/api/telegram/miniapp/intelligence/decisions?limit=10',
+    '/api/telegram/miniapp/paper/positions?limit=10', '/api/telegram/miniapp/paper/positions/1/outcomes',
+    '/api/telegram/miniapp/paper/journal?limit=50', '/api/telegram/miniapp/wallet',
+    '/api/telegram/miniapp/intelligence/status', '/api/telegram/miniapp/version',
+    '/api/telegram/miniapp/market/status'
   ]) {
     assert.ok(urls.includes(expected), `missing read of ${expected}`);
   }
 
-  // Placeholders and write/control routes are never touched.
+  // Every data read goes through the protected Mini App surface — the session exchange is the
+  // only request outside it, and no public read path is used for Mini App data.
+  for (const url of urls) {
+    assert.ok(
+      url === '/api/telegram/session' || url.startsWith('/api/telegram/miniapp/'),
+      `${url} must be a protected Mini App route`
+    );
+  }
+
+  // Placeholders, public read paths and write/control routes are never touched.
   for (const forbidden of ['/api/signals', '/api/positions', '/api/trades', '/api/settings', '/api/control',
-    '/api/scan', '/api/intelligence/evaluate', '/api/paper/monitor', '/api/auth/session']) {
+    '/api/scan', '/api/intelligence/evaluate', '/api/paper/monitor', '/api/auth/session',
+    '/api/system/mode', '/api/status', '/api/intelligence/decisions', '/api/paper/positions',
+    '/api/paper/journal', '/api/wallet', '/api/intelligence/status', '/api/version', '/api/market/status']) {
     assert.ok(!urls.some((url) => url.startsWith(forbidden)), `${forbidden} must never be called`);
   }
   const writes = ui.calls.filter((call) => call.method !== 'GET');
@@ -432,21 +444,21 @@ async function signalsScenario(overrides) {
 
 test('empty, unavailable and malformed signal reads render three distinct states', async () => {
   // Empty: the backend answered, and stored nothing.
-  const emptyUi = await signalsScenario({ '/api/intelligence/decisions?limit=10': json(200, EMPTY_RECORDS_PAYLOAD) });
+  const emptyUi = await signalsScenario({ '/api/telegram/miniapp/intelligence/decisions?limit=10': json(200, EMPTY_RECORDS_PAYLOAD) });
   assert.equal(emptyUi.element('signalsEmpty').hidden, false, 'a successful empty read shows the empty state');
   const emptyNote = emptyUi.element('signalsNote').textContent;
   assert.match(emptyNote, /NO INTELLIGENCE RECORDS YET/);
   assert.equal(emptyUi.element('signalsNote').classList.contains('is-error'), false);
 
   // Unavailable: the read failed. That is not "no records".
-  const unavailableUi = await signalsScenario({ '/api/intelligence/decisions?limit=10': () => { throw new Error('socket closed'); } });
+  const unavailableUi = await signalsScenario({ '/api/telegram/miniapp/intelligence/decisions?limit=10': () => { throw new Error('socket closed'); } });
   const unavailableNote = unavailableUi.element('signalsNote').textContent;
   assert.match(unavailableNote, /UNREACHABLE/);
   assert.equal(unavailableUi.element('signalsNote').classList.contains('is-error'), true);
   assert.equal(unavailableUi.element('signalsEmpty').hidden, true, 'a failed read claims no empty state');
 
   // Malformed: a 200 whose body is not the documented shape. That is not "no records" either.
-  const malformedUi = await signalsScenario({ '/api/intelligence/decisions?limit=10': json(200, { nope: true }) });
+  const malformedUi = await signalsScenario({ '/api/telegram/miniapp/intelligence/decisions?limit=10': json(200, { nope: true }) });
   const malformedNote = malformedUi.element('signalsNote').textContent;
   assert.match(malformedNote, /does not understand/i);
   assert.equal(malformedUi.element('signalsNote').classList.contains('is-error'), true);
@@ -467,9 +479,9 @@ test('a failed read renders an error state and never fabricated rows — there i
   const ui = boot({
     telegram: webApp(INIT_DATA),
     handler: fixtureRouter({
-      '/api/system/mode': failing,
-      '/api/status': failing,
-      '/api/paper/positions?limit=10': failing
+      '/api/telegram/miniapp/system/mode': failing,
+      '/api/telegram/miniapp/status': failing,
+      '/api/telegram/miniapp/paper/positions?limit=10': failing
     })
   });
   await settle();
@@ -518,7 +530,7 @@ test('the wallet distinguishes a verified zero from an unavailable balance', asy
 
   const downUi = boot({
     telegram: webApp(INIT_DATA),
-    handler: fixtureRouter({ '/api/wallet': json(200, WALLET_UNAVAILABLE) })
+    handler: fixtureRouter({ '/api/telegram/miniapp/wallet': json(200, WALLET_UNAVAILABLE) })
   });
   await settle();
   downUi.element('nav-wallet').fire('click');

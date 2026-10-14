@@ -10,9 +10,10 @@
    - The short-lived read-only bearer token returned by POST /api/telegram/session lives in a
      module-private variable only. It is never written to localStorage, sessionStorage, a URL,
      a cookie, a DOM attribute or a log line.
-   - The token is sent as `Authorization: Bearer` on data reads. KNOWN LIMITATION (documented,
-     for a separate security review): the existing public read endpoints do not yet enforce this
-     session server-side; this component adds no authentication middleware.
+   - The token is sent as `Authorization: Bearer` on data reads, and every data read goes through
+     the protected Mini App routes under /api/telegram/miniapp/… The server verifies the bearer
+     session against the database (digest, expiry, revocation) on every single request before any
+     data is returned; the app never relies on a client-side check for security.
    - This app is strictly read-only: it requests no write or control endpoint — no ON/OFF, no
      scan, no evaluate, no close, no kill switch. LIVE TRADING DISABLED always.
    - No mock data exists in this app: mock-data.js is not loaded, and a failed read renders an
@@ -30,21 +31,25 @@
 
   const api = global.TS_API;
 
-  // The exact read endpoints this app uses. Placeholders (/api/signals, /api/trades, ...) are
-  // deliberately absent, and no write route appears anywhere in this file.
+  // The exact read endpoints this app uses: the protected Mini App surface only. Placeholders
+  // (/api/signals, /api/trades, ...) are deliberately absent, no write route appears anywhere in
+  // this file, and no public (unauthenticated) read path is used — every route below sits behind
+  // the server-side Mini App bearer-session check. POST /api/telegram/session is the session
+  // exchange itself and is the only request made without a bearer token.
+  const MINI = '/api/telegram/miniapp';
   const ENDPOINTS = {
     session: '/api/telegram/session',
-    mode: '/api/system/mode',
-    status: '/api/status',
-    decisions: '/api/intelligence/decisions?limit=10',
-    homeDecisions: '/api/intelligence/decisions?limit=3',
-    positions: '/api/paper/positions?limit=10',
-    outcomes: '/api/paper/positions/{id}/outcomes',
-    journal: '/api/paper/journal?limit=50',
-    wallet: '/api/wallet',
-    intelligenceStatus: '/api/intelligence/status',
-    version: '/api/version',
-    marketStatus: '/api/market/status'
+    mode: MINI + '/system/mode',
+    status: MINI + '/status',
+    decisions: MINI + '/intelligence/decisions?limit=10',
+    homeDecisions: MINI + '/intelligence/decisions?limit=3',
+    positions: MINI + '/paper/positions?limit=10',
+    outcomes: MINI + '/paper/positions/{id}/outcomes',
+    journal: MINI + '/paper/journal?limit=50',
+    wallet: MINI + '/wallet',
+    intelligenceStatus: MINI + '/intelligence/status',
+    version: MINI + '/version',
+    marketStatus: MINI + '/market/status'
   };
 
   const SURFACES = ['home', 'signals', 'positions', 'trades', 'wallet', 'settings'];
