@@ -40,7 +40,11 @@ const FRONTEND_ASSETS = Object.freeze([
   'trades.js',
   'settings.js',
   'wallet.js',
-  'mock-data.js'
+  'mock-data.js',
+  // The Telegram Mini App (Phase 5, component 3) lives under backend/frontend/ and is served
+  // under its own clean names below. It loads no mock data: `mock-data.js` is not part of it.
+  'backend/frontend/miniapp.html',
+  'backend/frontend/miniapp.js'
 ]);
 
 function contentTypeFor(file) {
@@ -53,6 +57,9 @@ for (const file of FRONTEND_ASSETS) {
 }
 // The landing page is the same document as /index.html.
 ROUTES.set('/', 'index.html');
+// Clean Mini App URLs; the same two files are also reachable under their allowlisted paths.
+ROUTES.set('/miniapp.html', 'backend/frontend/miniapp.html');
+ROUTES.set('/miniapp.js', 'backend/frontend/miniapp.js');
 
 /**
  * Resolves a request path to a servable asset.
