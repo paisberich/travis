@@ -13,6 +13,7 @@ const assert = require('node:assert/strict');
 
 const {
   createTelegramBot,
+  createTelegramTransport,
   describeTelegramConfiguration,
   COMMANDS
 } = require('../backend/telegram/bot');
@@ -22,6 +23,7 @@ const { createOperationalStateStore } = require('../backend/system/operational-s
 const { createPositionManager } = require('../backend/paper/positions');
 const { createTradeJournal } = require('../backend/paper/journal');
 const { createWalletReader } = require('../backend/wallet/view');
+const { createShutdownController } = require('../backend/index');
 
 const OPERATOR_CHAT = '111222333';
 const TOKEN = 'SAMPLETELEGRAMTOKENNOTAREALONE';
@@ -68,6 +70,102 @@ function lastResponseText(bot) {
   assert.ok(bot.sentLog.length > 0, 'expected at least one sent message');
   return bot.sentLog[bot.sentLog.length - 1].text;
 }
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+test('Telegram transport passes its abort signal and clears the timeout after success', async () => {
+  const originalSetTimeout = global.setTimeout;
+  const originalClearTimeout = global.clearTimeout;
+  let timeoutId = 0;
+  const cleared = [];
+  global.setTimeout = (callback, delay) => {
+    timeoutId += 1;
+    return { id: timeoutId, callback, delay };
+  };
+  global.clearTimeout = (timer) => { cleared.push(timer.id); };
+  try {
+    let request;
+    const transport = createTelegramTransport({
+      token: TOKEN,
+      timeoutMs: 1234,
+      fetchImpl: async (_url, init) => {
+        request = init;
+        return { ok: true, status: 200, json: async () => ({ ok: true, result: [] }) };
+      }
+    });
+    const result = await transport.call('getUpdates', {});
+    assert.equal(result.ok, true);
+    assert.ok(request.signal instanceof AbortSignal);
+    assert.equal(request.signal.aborted, false);
+    assert.deepEqual(cleared, [1]);
+  } finally {
+    global.setTimeout = originalSetTimeout;
+    global.clearTimeout = originalClearTimeout;
+  }
+});
+
+test('Telegram transport aborts a stalled fetch on timeout and clears its timer', async () => {
+  const originalSetTimeout = global.setTimeout;
+  const originalClearTimeout = global.clearTimeout;
+  let timer;
+  let cleared = false;
+  global.setTimeout = (callback) => { timer = callback; return 7; };
+  global.clearTimeout = (id) => { if (id === 7) cleared = true; };
+  try {
+    let request;
+    const transport = createTelegramTransport({
+      token: TOKEN,
+      fetchImpl: (_url, init) => {
+        request = init;
+        return new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () => {
+            const error = new Error('request URL with token must not escape');
+            error.name = 'AbortError';
+            reject(error);
+          }, { once: true });
+        });
+      }
+    });
+    const pending = transport.call('getUpdates', {});
+    await Promise.resolve();
+    assert.ok(request);
+    timer();
+    const result = await pending;
+    assert.deepEqual(result, { ok: false, payload: null, status: 0, error: 'request_timeout' });
+    assert.equal(request.signal.aborted, true);
+    assert.equal(cleared, true);
+    assert.equal(JSON.stringify(result).includes(TOKEN), false);
+  } finally {
+    global.setTimeout = originalSetTimeout;
+    global.clearTimeout = originalClearTimeout;
+  }
+});
+
+test('Telegram transport clears its timeout after a network failure without leaking its URL', async () => {
+  const originalSetTimeout = global.setTimeout;
+  const originalClearTimeout = global.clearTimeout;
+  let cleared = false;
+  global.setTimeout = () => 13;
+  global.clearTimeout = (id) => { if (id === 13) cleared = true; };
+  try {
+    const transport = createTelegramTransport({
+      token: TOKEN,
+      fetchImpl: async () => { throw new Error(`failed at https://api.telegram.org/bot${TOKEN}/getUpdates`); }
+    });
+    const result = await transport.call('getUpdates', {});
+    assert.deepEqual(result, { ok: false, payload: null, status: 0, error: 'network_error' });
+    assert.equal(cleared, true);
+    assert.equal(JSON.stringify(result).includes(TOKEN), false);
+  } finally {
+    global.setTimeout = originalSetTimeout;
+    global.clearTimeout = originalClearTimeout;
+  }
+});
 
 test('configuration description carries only labels, never values', () => {
   const described = describeTelegramConfiguration({
@@ -401,9 +499,146 @@ test('long polling acknowledges the last update id, so a redelivery never double
 
   const second = await bot.pollCycle({ wait: false });
   assert.equal(second.ok, true);
-  assert.equal(polls()[1].body.offset, 6, 'the acknowledged offset is the last update id');
+  assert.equal(polls()[1].body.offset, 7, 'the acknowledged offset is the last update id plus one');
   const answeredCommands = bot.sentLog.length;
   assert.equal(answeredCommands, 2, 'both authorized commands are answered exactly once');
+});
+
+test('overlapping poll triggers share one request and acknowledge only handled updates', async () => {
+  const gate = deferred();
+  const calls = [];
+  const update = { update_id: 19, message: privateMessage('/help').message };
+  const bot = createTelegramBot({
+    config: botConfig(),
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init, body: JSON.parse(init.body) });
+      await gate.promise;
+      return { ok: true, status: 200, json: async () => ({ ok: true, result: [update] }) };
+    }
+  });
+
+  const first = bot.pollCycle({ wait: false });
+  const overlapping = bot.pollCycle({ wait: false });
+  assert.strictEqual(overlapping, first);
+  await Promise.resolve();
+  const polls = () => calls.filter((call) => call.body.allowed_updates !== undefined);
+  assert.equal(polls().length, 1);
+  assert.equal(polls()[0].body.offset, undefined);
+
+  gate.resolve();
+  const result = await first;
+  assert.equal(result.ok, true);
+  assert.equal(bot.sentLog.length, 1);
+  const next = await bot.pollCycle({ wait: false });
+  assert.equal(next.ok, true);
+  assert.equal(polls().length, 2);
+  assert.equal(polls()[1].body.offset, 20, 'offset advances only after update handler completes');
+});
+
+test('a failed poll request leaves the Telegram offset unchanged for retry', async () => {
+  const calls = [];
+  const bot = createTelegramBot({
+    config: botConfig(),
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      calls.push(body);
+      if (calls.length === 1) throw new Error('synthetic network failure');
+      return { ok: true, status: 200, json: async () => ({ ok: true, result: [] }) };
+    }
+  });
+  const failed = await bot.pollCycle({ wait: false });
+  assert.equal(failed.ok, false);
+  const retried = await bot.pollCycle({ wait: false });
+  assert.equal(retried.ok, true);
+  assert.equal(calls[0].offset, undefined);
+  assert.equal(calls[1].offset, undefined, 'a failed request never advances the offset');
+});
+
+test('gateway shutdown stops timer ticks, aborts polling and waits for active update handlers before SQLite closes', async () => {
+  const handlerGate = deferred();
+  let handlerStarted;
+  const handlerStartedPromise = new Promise((resolve) => { handlerStarted = resolve; });
+  const transportCalls = [];
+  const gateway = createTelegramGateway({
+    appConfig: {
+      telegram: { driver: 'polling', operatorChatIds: [OPERATOR_CHAT] },
+      secrets: { telegramBotToken: TOKEN }
+    },
+    walletReader: {
+      async getWalletView() {
+        handlerStarted();
+        await handlerGate.promise;
+        return { available: false, reason: 'synthetic_unavailable' };
+      }
+    },
+    fetchImpl: async (_url, init) => {
+      transportCalls.push(init);
+      if (transportCalls.length === 1) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, result: [{
+          update_id: 40,
+          message: privateMessage('/wallet').message
+        }] }) };
+      }
+      return new Promise((_resolve, reject) => {
+        init.signal.addEventListener('abort', () => {
+          const error = new Error('aborted');
+          error.name = 'AbortError';
+          reject(error);
+        }, { once: true });
+      });
+    }
+  });
+  assert.equal(gateway.startPolling().ok, true);
+
+  // Trigger the active gateway interval deterministically without waiting for the 1-second tick.
+  await new Promise((resolve) => setTimeout(resolve, 1_020));
+  await handlerStartedPromise;
+  const events = [];
+  const shutdown = createShutdownController({
+    telegram: gateway,
+    server: null,
+    db: { close() { events.push('db.close'); } },
+    logger: { info() { events.push('info'); }, error(message) { events.push(String(message)); } },
+    timeoutMs: 3_000
+  });
+  const stopping = shutdown.run('SIGTERM');
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(events.includes('db.close'), false, 'SQLite waits for the active update handler');
+  const countAtStop = transportCalls.length;
+  await new Promise((resolve) => setTimeout(resolve, 1_050));
+  assert.equal(transportCalls.length, countAtStop, 'cleared interval starts no new polling requests');
+  handlerGate.resolve();
+  const result = await stopping;
+  assert.equal(result.ok, true);
+  assert.equal(events.includes('db.close'), true);
+});
+
+test('repeated gateway shutdown calls drain once and do not duplicate cleanup', async () => {
+  const gateway = createTelegramGateway({
+    appConfig: {
+      telegram: { driver: 'polling', operatorChatIds: [OPERATOR_CHAT] },
+      secrets: { telegramBotToken: TOKEN }
+    },
+    fetchImpl: async (_url, init) => new Promise((_resolve, reject) => {
+      init.signal.addEventListener('abort', () => {
+        const error = new Error('aborted');
+        error.name = 'AbortError';
+        reject(error);
+      }, { once: true });
+    })
+  });
+  const original = gateway.bot.pollCycle;
+  let calls = 0;
+  gateway.bot.pollCycle = (...args) => { calls += 1; return original(...args); };
+  assert.equal(gateway.startPolling().ok, true);
+  const pending = gateway.bot.pollCycle({ wait: false });
+  await Promise.resolve();
+  const firstStop = gateway.stopPolling();
+  const secondStop = gateway.stopPolling();
+  assert.strictEqual(firstStop, secondStop);
+  assert.equal(calls, 1);
+  await Promise.all([firstStop, pending]);
 });
 
 test('no update is ever processed without an operator chat id even when it is malformed', async () => {

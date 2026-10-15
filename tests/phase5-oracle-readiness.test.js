@@ -383,7 +383,8 @@ test('SIGTERM shuts the real server down gracefully with exit code 0 and logs no
 
     const out = proc.output();
     assert.match(out, /shutdown initiated \(SIGTERM\)/);
-    assert.match(out, /shutdown: telegram polling stopped/);
+    assert.match(out, /shutdown: telegram polling stopped; draining active updates/);
+    assert.match(out, /shutdown: Telegram update handlers drained/);
     assert.match(out, /shutdown: HTTP listener closed; in-flight requests finished/);
     assert.match(out, /shutdown: SQLite connection closed/);
     assert.match(out, /shutdown complete/);

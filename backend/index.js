@@ -89,11 +89,12 @@ function createShutdownController({
 
     // 1. Telegram polling first: the gateway's stop is synchronous, idempotent and clears the
     //    heartbeat interval, so no further poll cycle can touch the database.
+    let telegramDrain = Promise.resolve();
     try {
       if (telegram && typeof telegram.stopPolling === 'function') {
-        telegram.stopPolling();
+        telegramDrain = Promise.resolve(telegram.stopPolling());
       }
-      log.info('shutdown: telegram polling stopped');
+      log.info('shutdown: telegram polling stopped; draining active updates');
     } catch (error) {
       failures.push('telegram_stop_failed');
       log.error(`shutdown: stopping telegram polling failed: ${error.message}`);
@@ -118,8 +119,38 @@ function createShutdownController({
       log.error(`shutdown: closing the HTTP listener failed: ${httpResult.error ? httpResult.error.message : 'unknown_error'}`);
     }
 
-    // 3. SQLite last — and never while in-flight work may still require it.
-    if (failures.includes('http_close_timeout')) {
+    // 3. Drain Telegram handlers before SQLite closes. They share this connection and may still
+    //    be reading it after the polling request itself has been cancelled.
+    let telegramDrainTimedOut = false;
+    if (telegramDrain) {
+      let timer;
+      try {
+        await Promise.race([
+          telegramDrain,
+          new Promise((resolve) => {
+            timer = setTimeout(() => {
+              telegramDrainTimedOut = true;
+              resolve();
+            }, timeoutMs);
+          })
+        ]);
+      } catch (error) {
+        failures.push('telegram_drain_failed');
+        log.error(`shutdown: draining Telegram updates failed: ${error.message}`);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+    if (telegramDrainTimedOut) {
+      failures.push('telegram_drain_timeout');
+      log.error(`shutdown: timed out after ${timeoutMs}ms draining Telegram update handlers`);
+    } else if (!failures.includes('telegram_stop_failed') && !failures.includes('telegram_drain_failed')) {
+      log.info('shutdown: Telegram update handlers drained');
+    }
+
+    // 4. SQLite last — and never while in-flight HTTP or Telegram work may still require it.
+    if (failures.includes('http_close_timeout') || telegramDrainTimedOut
+      || failures.includes('telegram_stop_failed') || failures.includes('telegram_drain_failed')) {
       log.error('shutdown: SQLite left open because in-flight work may still require it; WAL recovers on the next start');
     } else {
       try {

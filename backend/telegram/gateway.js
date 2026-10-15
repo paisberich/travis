@@ -129,7 +129,14 @@ function createTelegramGateway({
     // cannot pile up unbounded polls behind a hanging request (one cycle at a time at most,
     // enforced inside the bot's pollCycle/startPolling pair).
     interval = setInterval(() => {
-      bot.pollCycle({ wait: false }).catch(() => { /* logged inside the bot */ });
+      if (stopped) return;
+      bot.pollCycle({ wait: false }).then((result) => {
+        if (!result.ok && logger && typeof logger.warn === 'function') {
+          logger.warn({ reason: result.reason || 'poll_cycle_failed' }, 'telegram poll cycle failed');
+        }
+      }).catch(() => {
+        if (logger && typeof logger.error === 'function') logger.error('telegram poll cycle failed unexpectedly');
+      });
     }, 1_000);
     return { ok: true };
   }
@@ -137,8 +144,9 @@ function createTelegramGateway({
   function stopPolling() {
     stopped = true;
     if (interval) { clearInterval(interval); interval = null; }
-    bot.stop('gateway stopped');
-    return { stopped: true };
+    // stop() aborts the active getUpdates request and resolves only after any received update
+    // handlers have settled, so callers can safely close the shared database afterward.
+    return bot.stop('gateway stopped');
   }
 
   return {
@@ -146,6 +154,7 @@ function createTelegramGateway({
     config: bot.configuration,
     startPolling,
     stopPolling,
+    drain: () => bot.drain(),
     isPolling: () => Boolean(interval)
   };
 }

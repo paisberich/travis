@@ -84,30 +84,43 @@ function createTelegramTransport({ token, fetchImpl, timeoutMs = 10_000 }) {
   if (typeof fetchImpl !== 'function') throw new Error('A fetch implementation is required.');
   return {
     tokenConfigured: Boolean(token),
-    async call(method, body, { timeoutMs: override } = {}) {
-      const timeout = Math.max(1_000, override || timeoutMs);
-      const controller = typeof AbortController === 'function' ? new AbortController() : null;
-      const timer = setTimeout(() => { if (controller) controller.abort(); }, timeout);
+    async call(method, body, { timeoutMs: override, signal: externalSignal } = {}) {
+      const timeout = Math.max(1, override || timeoutMs);
+      const controller = new AbortController();
+      let timedOut = false;
+      const onExternalAbort = () => controller.abort();
+      const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeout);
+      if (externalSignal) {
+        if (externalSignal.aborted) controller.abort();
+        else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
 
       try {
         const response = await fetchImpl(`${TELEGRAM_API_BASE}/bot${token}/${method}`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(body || {})
+          body: JSON.stringify(body || {}),
+          signal: controller.signal
         });
 
         let payload = null;
         try { payload = await response.json(); } catch { payload = null; }
         return { ok: Boolean(response.ok && payload && payload.ok), payload, status: response.status };
-      } catch (error) {
+      } catch {
+        // Never surface a fetch error string: some implementations include the request URL,
+        // which contains the bot token. Callers receive a safe, stable reason only.
         return {
           ok: false,
           payload: null,
           status: 0,
-          error: redactSecret(String((error && error.message) || 'network error'), token)
+          error: timedOut ? 'request_timeout' : (externalSignal?.aborted ? 'request_aborted' : 'network_error')
         };
       } finally {
         clearTimeout(timer);
+        if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
       }
     }
   };
@@ -141,6 +154,11 @@ function createTelegramBot({
   // One-cycle-at-a-time long polling with bounded retries: an error never kills the backend.
   let stoppedReason = null;
   let polling = null;
+  let activeCycle = null;
+  let activePollController = null;
+  let stopPromise = null;
+  // Telegram expects the next update id to acknowledge; leave it unchanged until each
+  // corresponding update handler has settled successfully.
   let offset = 0;
   let consecutiveSendFailures = 0;
   const maxBackoffMs = 30_000;
@@ -381,35 +399,62 @@ function createTelegramBot({
    * One polling cycle: fetch updates, route them, acknowledge the last seen update id, so a
    * redelivery never double-answers. Tests drive this function directly instead of timers.
    */
-  async function pollCycle({ wait = true } = {}) {
-    if (!started) return { ok: false, reason: startBlock };
-    if (stoppedReason) return { ok: false, reason: stoppedReason };
+  function pollCycle({ wait = true } = {}) {
+    if (activeCycle) return activeCycle;
+    if (!started) return Promise.resolve({ ok: false, reason: startBlock });
+    if (stoppedReason) return Promise.resolve({ ok: false, reason: stoppedReason });
+
+    const controller = new AbortController();
+    activePollController = controller;
+    let current;
+    current = runPollCycle({ wait, signal: controller.signal })
+      .catch(() => {
+        if (logger && typeof logger.error === 'function') {
+          logger.error('telegram poll cycle failed unexpectedly');
+        }
+        return { ok: false, reason: 'poll_cycle_failed' };
+      })
+      .finally(() => {
+        if (activeCycle === current) activeCycle = null;
+        if (activePollController === controller) activePollController = null;
+      });
+    activeCycle = current;
+    return current;
+  }
+
+  async function runPollCycle({ wait, signal }) {
     const result = await transport.call('getUpdates', {
       offset: offset || undefined,
       timeout: wait ? DEFAULT_POLL_TIMEOUT_SEC : 0,
       allowed_updates: ['message']
-    }, { timeoutMs: (DEFAULT_POLL_TIMEOUT_SEC + 5) * 1000 });
+    }, { timeoutMs: (DEFAULT_POLL_TIMEOUT_SEC + 5) * 1000, signal });
 
     if (!result.ok) {
-      const reason = redactSecret(result.error || '(status ' + result.status + ')', token);
-      return { ok: false, reason };
+      return { ok: false, reason: result.error || `telegram_http_${result.status || 'unavailable'}` };
     }
 
     const updates = result.payload && Array.isArray(result.payload.result) ? result.payload.result : [];
-    let newestId = offset;
+    let processed = 0;
     for (const update of updates) {
-      const id = Number(update && update.update_id);
-      if (Number.isFinite(id)) newestId = Math.max(newestId, id);
       try {
         await handleUpdate(update);
-      } catch (error) {
+      } catch {
+        // Do not acknowledge this update or any later update in the batch. Telegram will
+        // redeliver starting at the last successfully processed update on the next poll.
         if (logger && typeof logger.error === 'function') {
-          logger.error({ err: redactSecret(String((error && error.message) || 'unknown'), token) }, 'telegram update handling failed');
+          logger.error('telegram update handler failed; update was not acknowledged');
         }
+        return { ok: false, reason: 'update_handler_failed', updates: processed };
+      }
+
+      const id = Number(update && update.update_id);
+      if (Number.isSafeInteger(id) && id >= 0) offset = Math.max(offset, id + 1);
+      processed += 1;
+      if (stoppedReason) {
+        return { ok: false, reason: stoppedReason, updates: processed };
       }
     }
-    offset = Math.max(offset, newestId);
-    return { ok: true, updates: updates.length };
+    return { ok: true, updates: processed };
   }
 
   /**
@@ -449,10 +494,15 @@ function createTelegramBot({
   }
 
   function stop(reason = 'stopped') {
+    if (stopPromise) return stopPromise;
     stoppedReason = String(reason || 'stopped').slice(0, 64);
     if (polling) polling.ok = false;
     polling = null;
-    return { stopped: true, reason: stoppedReason };
+    if (activePollController) activePollController.abort();
+    // A completed HTTP response may already be inside an update handler. Do not claim the bot
+    // is drained until that handler and the rest of the received batch have settled.
+    stopPromise = activeCycle || Promise.resolve({ ok: true, updates: 0 });
+    return stopPromise;
   }
 
   return {
@@ -463,6 +513,7 @@ function createTelegramBot({
     pollCycle,
     startPolling,
     stop,
+    drain: () => activeCycle || Promise.resolve({ ok: true, updates: 0 }),
     sentLog,
     isPolling: () => Boolean(polling),
     // Machine-readable truth used by audit; read-only by construction.
