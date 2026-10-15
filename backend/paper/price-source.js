@@ -72,8 +72,14 @@ function createPriceSource({
     const price = Number(priceUsd);
     if (!Number.isFinite(price) || price <= 0) return { recorded: false, code: 'invalid_price' };
 
-    const observedAtIso = new Date(observedAt).toISOString();
-    if (!Number.isFinite(Date.parse(observedAtIso))) return { recorded: false, code: 'invalid_timestamp' };
+    let observedAtMs;
+    try {
+      observedAtMs = new Date(observedAt).getTime();
+    } catch {
+      return { recorded: false, code: 'invalid_timestamp' };
+    }
+    if (!Number.isFinite(observedAtMs)) return { recorded: false, code: 'invalid_timestamp' };
+    const observedAtIso = new Date(observedAtMs).toISOString();
 
     const sourceLabel = String(source ?? '').trim().slice(0, MAX_SOURCE_LENGTH);
     if (!sourceLabel) return { recorded: false, code: 'invalid_source' };
