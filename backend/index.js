@@ -8,6 +8,7 @@ const { createOperationalStateStore } = require('./system/operational-state');
 const { createSessionManager } = require('./auth/sessions');
 const { createWalletReader } = require('./wallet/view');
 const { createTelegramGateway } = require('./telegram/gateway');
+const { createAutonomyScheduler } = require('./system/autonomy-scheduler');
 
 /**
  * The single bind address, stated explicitly so no platform default is involved: the service
@@ -46,6 +47,7 @@ const SHUTDOWN_EXIT_GRACE_MS = 3_000;
 function createShutdownController({
   server = null,
   telegram = null,
+  scheduler = null,
   db = null,
   logger = null,
   timeoutMs = SHUTDOWN_TIMEOUT_MS
@@ -87,17 +89,28 @@ function createShutdownController({
     const failures = [];
     log.info(`shutdown initiated (${String(reason)}) — ordered cleanup: telegram polling, HTTP listener, SQLite`);
 
-    // 1. Telegram polling first: the gateway's stop is synchronous, idempotent and clears the
-    //    heartbeat interval, so no further poll cycle can touch the database.
-    let telegramDrain = Promise.resolve();
+    // 1. Stop scheduler timers and Telegram polling before closing the listener or database.
+    //    Both stop methods synchronously prevent new work and return drains for active work.
+    let schedulerStopFailed = false;
+    let telegramStopFailed = false;
+    let schedulerDrain;
+    let telegramDrain;
     try {
-      if (telegram && typeof telegram.stopPolling === 'function') {
-        telegramDrain = Promise.resolve(telegram.stopPolling());
-      }
+      schedulerDrain = Promise.resolve(scheduler && typeof scheduler.stop === 'function' ? scheduler.stop() : null)
+        .catch(() => { schedulerStopFailed = true; return null; });
+    } catch {
+      schedulerStopFailed = true;
+      schedulerDrain = Promise.resolve(null);
+    }
+    try {
+      telegramDrain = Promise.resolve(telegram && typeof telegram.stopPolling === 'function' ? telegram.stopPolling() : null)
+        .catch(() => { telegramStopFailed = true; return null; });
+    } catch {
+      telegramStopFailed = true;
+      telegramDrain = Promise.resolve(null);
+    }
+    if (!schedulerStopFailed && !telegramStopFailed) {
       log.info('shutdown: telegram polling stopped; draining active updates');
-    } catch (error) {
-      failures.push('telegram_stop_failed');
-      log.error(`shutdown: stopping telegram polling failed: ${error.message}`);
     }
 
     // 2. HTTP listener: stop accepting connections, let in-flight requests finish (bounded).
@@ -119,38 +132,55 @@ function createShutdownController({
       log.error(`shutdown: closing the HTTP listener failed: ${httpResult.error ? httpResult.error.message : 'unknown_error'}`);
     }
 
-    // 3. Drain Telegram handlers before SQLite closes. They share this connection and may still
-    //    be reading it after the polling request itself has been cancelled.
-    let telegramDrainTimedOut = false;
-    if (telegramDrain) {
-      let timer;
-      try {
-        await Promise.race([
-          telegramDrain,
-          new Promise((resolve) => {
-            timer = setTimeout(() => {
-              telegramDrainTimedOut = true;
-              resolve();
-            }, timeoutMs);
-          })
-        ]);
-      } catch (error) {
-        failures.push('telegram_drain_failed');
-        log.error(`shutdown: draining Telegram updates failed: ${error.message}`);
-      } finally {
-        if (timer) clearTimeout(timer);
+    // 3. Drain scheduler cycles and Telegram handlers before SQLite closes. They may both use
+    //    the shared database. One bounded wait covers the combined drain budget.
+    let backgroundDrainTimedOut = false;
+    let backgroundDrainFailed = false;
+    let drainTimer;
+    try {
+      const drains = await Promise.race([
+        Promise.all([schedulerDrain, telegramDrain]).then((results) => Promise.allSettled(results.map((result) => result))),
+        new Promise((resolve) => {
+          drainTimer = setTimeout(() => {
+            backgroundDrainTimedOut = true;
+            resolve(null);
+          }, timeoutMs);
+        })
+      ]);
+      if (drains) {
+        for (const [index, result] of drains.entries()) {
+          if (result.status !== 'rejected') continue;
+          backgroundDrainFailed = true;
+          const task = index === 0 ? 'autonomy scheduler' : 'Telegram updates';
+          failures.push(index === 0 ? 'scheduler_drain_failed' : 'telegram_drain_failed');
+          log.error(`shutdown: draining ${task} failed: ${result.reason?.message || 'unknown_error'}`);
+        }
       }
+    } finally {
+      if (drainTimer) clearTimeout(drainTimer);
     }
-    if (telegramDrainTimedOut) {
-      failures.push('telegram_drain_timeout');
-      log.error(`shutdown: timed out after ${timeoutMs}ms draining Telegram update handlers`);
-    } else if (!failures.includes('telegram_stop_failed') && !failures.includes('telegram_drain_failed')) {
+    if (schedulerStopFailed) {
+      failures.push('scheduler_stop_failed');
+      backgroundDrainFailed = true;
+      log.error('shutdown: stopping autonomy scheduler failed');
+    }
+    if (telegramStopFailed) {
+      failures.push('telegram_stop_failed');
+      backgroundDrainFailed = true;
+      log.error('shutdown: stopping telegram polling failed');
+    }
+    if (backgroundDrainTimedOut) {
+      failures.push('background_drain_timeout');
+      log.error(`shutdown: timed out after ${timeoutMs}ms draining scheduler and Telegram work`);
+    }
+    if (!backgroundDrainTimedOut && !backgroundDrainFailed) {
       log.info('shutdown: Telegram update handlers drained');
+      if (scheduler) log.info('shutdown: autonomy scheduler tasks drained');
     }
 
-    // 4. SQLite last — and never while in-flight HTTP or Telegram work may still require it.
-    if (failures.includes('http_close_timeout') || telegramDrainTimedOut
-      || failures.includes('telegram_stop_failed') || failures.includes('telegram_drain_failed')) {
+    // 4. SQLite last — never while in-flight HTTP, Telegram, or scheduler work may still use it.
+    if (failures.includes('http_close_timeout') || backgroundDrainTimedOut || backgroundDrainFailed
+      || failures.includes('scheduler_stop_failed') || failures.includes('telegram_stop_failed')) {
       log.error('shutdown: SQLite left open because in-flight work may still require it; WAL recovers on the next start');
     } else {
       try {
@@ -276,11 +306,26 @@ async function startServer() {
   app.locals.telegram = telegram;
   const telegramStart = telegram.startPolling();
 
+  const autonomyScheduler = createAutonomyScheduler({
+    config,
+    marketIntelligence,
+    intelligencePipeline,
+    operationalState,
+    evaluateGuard: app.locals.evaluateGuard,
+    logger
+  });
+  app.locals.autonomyScheduler = autonomyScheduler;
+
   // The server handle is retained (and bound explicitly) so shutdown closes this exact
   // listener instead of relying on an event the Express app itself never emits.
   const server = app.listen(config.apiPort, BIND_HOST, (error) => {
     if (error) {
-      // A failed bind must not leave the heartbeat interval running or the process half-alive.
+      // A failed bind must not leave scheduler or Telegram timers running while the process exits.
+      try {
+        autonomyScheduler.stop();
+      } catch {
+        // Nothing further to release; the nonzero exit below is what matters.
+      }
       try {
         telegram.stopPolling();
       } catch {
@@ -290,6 +335,8 @@ async function startServer() {
       process.exit(1);
       return;
     }
+    const schedulerStart = autonomyScheduler.start();
+    if (schedulerStart.started) logger.info('autonomy scheduler enabled (paper only)');
     logger.info(
       `TRYN running on http://${BIND_HOST}:${config.apiPort} (mode ${config.systemMode}, operational ${operationalState.describe().mode}, paper only, LIVE disabled; telegram ${telegramStart.ok ? 'polling started (read-only commands)' : `not started (${telegramStart.reason})`})`
     );
@@ -298,13 +345,18 @@ async function startServer() {
   // Safety net for any path that closes this listener outside the shutdown controller.
   server.once('close', () => {
     try {
+      autonomyScheduler.stop();
+    } catch {
+      // The process-level shutdown controller owns bounded draining and DB closure.
+    }
+    try {
       telegram.stopPolling();
     } catch {
       // Already stopped or never started; polling is a no-op after stopPolling anyway.
     }
   });
 
-  const shutdown = createShutdownController({ server, telegram, db, logger });
+  const shutdown = createShutdownController({ server, telegram, scheduler: autonomyScheduler, db, logger });
   installSignalHandlers({ shutdown, logger });
 
   return app;

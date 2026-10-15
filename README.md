@@ -227,7 +227,7 @@ Paper capital is not real money. There is no wallet, custody or settlement, and 
 - The single evaluate budget measures wall-clock time only; a provider that never resolves is bounded by the budget check between candidates rather than by cancelling the in-flight request.
 - Anonymous `WAIT`/`REJECT` results still consume the minimum-interval window of the evaluate route.
 - Duplicate-signal state, the loss cooldown and the kill switch are durable; the in-memory duplicate map is hydrated on startup, so a restart is consistent but not transactional with an in-flight evaluation.
-- There is still no scheduler: monitoring runs when `POST /api/paper/monitor` is called.
+- The autonomous paper scheduler is opt-in and per process. Monitoring can be scheduled while OFF/unverified, but new scans and evaluations require verified ON; providers and trusted prices can still be unavailable.
 - Operator control is a single shared credential with no per-operator identity, scoping, rotation or lockout. Anyone holding the token has full control authority; Phase 4 replaces this with real identity.
 - The operator gate, like the evaluate guard, is per process and in memory: it protects one instance, and a refused attempt is journaled only when a pipeline (and therefore a journal) is available.
 - Operator control is still one shared credential, now with a browser session in front of it: there is no per-operator identity, scoping or rotation, and a session carries exactly the same authority as the credential itself.
@@ -241,6 +241,17 @@ Paper capital is not real money. There is no wallet, custody or settlement, and 
 - Position exposure on a card is the stored `size_usd` (the notional committed at entry). The backend publishes no separate per-position exposure figure: gross exposure exists only as an aggregate in `GET /api/status`, and the page does not derive one.
 - No per-position return percentage is displayed. A `paper_positions` row does not persist one, and the recorded percentages live in the per-position outcome checkpoints, which the page uses only for the price chart.
 - The chart needs at least two recorded points, so a position opened moments ago shows an explicit "no recorded price history yet" note instead of a line, and a checkpoint whose observation window has not closed is never plotted.
+
+## Phase 6B autonomous paper scheduler
+
+The backend scheduler reuses the existing market scanner, trusted-price position monitor, intelligence pipeline, queue-free evaluation guard, and risk-gated paper-entry path. It is disabled unless `TRYN_AUTONOMY_ENABLED=true`; enabling it schedules monitoring, scans and evaluations on independent bounded intervals. Defaults are 60 seconds for monitoring and 300 seconds each for scans and evaluations. Each interval must be an integer from 1,000 ms through 86,400,000 ms:
+
+- `TRYN_AUTONOMY_ENABLED` (`false`): explicit opt-in switch.
+- `TRYN_AUTONOMY_MONITOR_INTERVAL_MS` (`60000`): bounded open-position monitoring cadence.
+- `TRYN_AUTONOMY_SCAN_INTERVAL_MS` (`300000`): bounded market scan cadence.
+- `TRYN_AUTONOMY_EVALUATE_INTERVAL_MS` (`300000`): bounded evaluation cadence.
+
+Monitoring may proceed while operational state is OFF or unverifiable; the existing pipeline uses only trusted/fresh observations and never fabricates prices. Scans and evaluations require a verified ON at scheduler entry, the pipeline repeats its own gate, and the independent risk engine and kill switch remain authoritative. An evaluation consumes only a valid, completed scan produced by the scheduler, and refuses it if a newer scan superseded it. Failures are sanitized and isolated per task, without retries or queues. Shutdown clears timers, prevents new cycles and drains active work under the existing 10-second shutdown bound; a drain timeout fails shutdown and keeps SQLite open. No live execution path is added.
 
 ## Phase 4 handoff
 

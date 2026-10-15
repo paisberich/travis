@@ -18,6 +18,30 @@ const {
 dotenv.config();
 
 const VALID_SYSTEM_MODES = new Set(['OFF', 'PAPER', 'LIVE']);
+const DEFAULT_AUTONOMY_INTERVALS = Object.freeze({
+  monitorIntervalMs: 60_000,
+  scanIntervalMs: 300_000,
+  evaluateIntervalMs: 300_000
+});
+
+function autonomyConfig(env) {
+  const enabledRaw = env.TRYN_AUTONOMY_ENABLED;
+  if (enabledRaw !== undefined && !['true', 'false'].includes(String(enabledRaw).trim().toLowerCase())) {
+    throw new Error('TRYN_AUTONOMY_ENABLED must be true or false.');
+  }
+  return {
+    enabled: String(enabledRaw || 'false').trim().toLowerCase() === 'true',
+    monitorIntervalMs: numericSetting(env, 'TRYN_AUTONOMY_MONITOR_INTERVAL_MS', DEFAULT_AUTONOMY_INTERVALS.monitorIntervalMs, {
+      min: 1_000, max: 86_400_000, integer: true
+    }),
+    scanIntervalMs: numericSetting(env, 'TRYN_AUTONOMY_SCAN_INTERVAL_MS', DEFAULT_AUTONOMY_INTERVALS.scanIntervalMs, {
+      min: 1_000, max: 86_400_000, integer: true
+    }),
+    evaluateIntervalMs: numericSetting(env, 'TRYN_AUTONOMY_EVALUATE_INTERVAL_MS', DEFAULT_AUTONOMY_INTERVALS.evaluateIntervalMs, {
+      min: 1_000, max: 86_400_000, integer: true
+    })
+  };
+}
 
 function numericSetting(env, name, fallback, { min = 0, max = Number.MAX_SAFE_INTEGER, integer = false } = {}) {
   const raw = env[name];
@@ -186,6 +210,7 @@ function createConfig(overrides = {}) {
       ),
       outcomeCheckpoints: [1, 5, 15, 30, 60]
     },
+    autonomy: autonomyConfig(env),
     api: {
       // Time budget and bounded concurrency/rate protection for POST /api/intelligence/evaluate.
       // The provider path is sequential and unbounded in duration, so the endpoint must bound it.
@@ -292,5 +317,7 @@ module.exports = {
   numericSetting,
   validateSystemMode,
   decisionProvider,
+  autonomyConfig,
+  DEFAULT_AUTONOMY_INTERVALS,
   createConfig
 };

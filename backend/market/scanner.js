@@ -24,6 +24,7 @@ function createMarketScanner({
   const activeFilters = { ...DEFAULT_FILTERS, ...filters };
   let activeScan = null;
   let latestScan = null;
+  let latestScanVersion = 0;
 
   async function runScan() {
     const scannedAt = new Date(now()).toISOString();
@@ -173,6 +174,7 @@ function createMarketScanner({
     let current;
     current = runScan().then((result) => {
       latestScan = structuredClone(result);
+      latestScanVersion += 1;
       return result;
     }).finally(() => {
       if (activeScan === current) activeScan = null;
@@ -183,7 +185,8 @@ function createMarketScanner({
 
   return {
     scan,
-    getLatestScan: () => latestScan ? structuredClone(latestScan) : null
+    getLatestScan: () => latestScan ? structuredClone(latestScan) : null,
+    getLatestScanVersion: () => latestScanVersion
   };
 }
 
