@@ -39,7 +39,7 @@ Tests use deterministic provider mocks and need no API keys or network access. T
 
 Copy `.env.example` to `.env`. `.env` and other `.env.*` files are ignored by Git; `.env.example` is intentionally tracked.
 
-`docs/configuration.md` is the complete reference: every environment variable with its default, which service each one belongs to, the operator-control contract, and the free-tier status of every provider. TRYN is built to run at zero cost — the default decision provider is deterministic and offline, market discovery needs no key, and no feature requires a paid plan or a payment method.
+`docs/configuration.md` is the complete reference: every environment variable with its default, which service each one belongs to, the operator-control contract, and the free-tier status of every provider. Runtime providers are chosen to allow a zero-cost local setup: the default decision provider is deterministic and offline, and market discovery needs no key. Railway Trial can provision a temporary service with a volume, but its one-time credit, account-specific egress, and time-limited volume retention do not guarantee 30 days of uninterrupted operation; see [`docs/railway-trial-setup.md`](docs/railway-trial-setup.md) and the broader [`docs/phase7-hosting-decision.md`](docs/phase7-hosting-decision.md).
 
 `.env.example` is a partial template that predates Phase 3; `docs/configuration.md` is the authoritative and complete list, and the backend runs on its documented defaults when a variable is absent. Add secrets through the environment (Freebuff: Settings → Environment), not to that file.
 

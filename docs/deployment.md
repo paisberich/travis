@@ -79,8 +79,8 @@ Telegram clients ──► https://<hostname> ──► Caddy (:80/:443, Let's E
 ## C. Runtime setup (future VM — not yet executed)
 
 **Node.js**
-- Required version: **`>=18`** (`package.json` → `engines.node`). A current Node LTS (20.x or
-  22.x) is the recommended install target.
+- Required version: **`>=22`** (`package.json` → `engines.node`), matching locked
+  `better-sqlite3@13.0.3`. Use an actively maintained Node LTS release 22 or newer.
 - Install and run (repository checked out at `/opt/tryn` on branch
   `feat/phase5-oracle-readiness` or its successor):
 
