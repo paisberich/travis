@@ -2,86 +2,171 @@
 'use strict';
 
 const fs = require('node:fs');
+const http = require('node:http');
 const path = require('node:path');
 
 function mark(stage, result) {
-  // Write synchronously so the last completed stage remains visible if a native addon crashes.
+  // Synchronous output preserves the last completed stage if a native addon segfaults.
   fs.writeSync(1, `TRYN_DIAG stage=${stage} result=${result}\n`);
 }
 
-function loadStage(stage, load) {
+async function runStage(stage, action) {
   mark(stage, 'begin');
   try {
-    load();
+    await action();
     mark(stage, 'ok');
     return true;
   } catch {
-    // Deliberately omit exception messages/stacks: configuration and native-loader errors may
-    // include deployment paths or values. The stage marker is enough to narrow the failure.
+    // Error messages and stacks can contain paths or environment-derived values.
     mark(stage, 'failed');
+    process.exitCode = 1;
     return false;
   }
 }
 
-const runtime = process.versions;
-mark(`runtime node=${runtime.node} platform=${process.platform} arch=${process.arch} abi=${runtime.modules || 'none'} napi=${runtime.napi || 'none'}`, 'observed');
+function loadModule(stage, modulePath) {
+  return runStage(stage, () => require(path.join(__dirname, modulePath)));
+}
 
-const moduleStages = [
-  ['config-import', '../backend/config'],
-  ['app-import', '../backend/app'],
-  ['database-module-import', '../backend/db'],
-  ['logger-import', '../backend/logging/logger'],
-  ['market-import', '../backend/market'],
-  ['intelligence-import', '../backend/intelligence'],
-  ['operational-state-import', '../backend/system/operational-state'],
-  ['sessions-import', '../backend/auth/sessions'],
-  ['wallet-import', '../backend/wallet/view'],
-  ['telegram-import', '../backend/telegram/gateway'],
-  ['scheduler-import', '../backend/system/autonomy-scheduler'],
-  ['entrypoint-import', '../backend/index']
-];
+function requestHealth(server) {
+  const address = server.address();
+  if (!address || typeof address === 'string') return Promise.reject(new Error('listener_address_unavailable'));
 
-for (const [stage, modulePath] of moduleStages) {
-  if (!loadStage(stage, () => require(path.join(__dirname, modulePath)))) {
-    process.exitCode = 1;
-    process.exit();
+  return new Promise((resolve, reject) => {
+    const request = http.get({
+      host: '127.0.0.1',
+      port: address.port,
+      path: '/api/health',
+      timeout: 3_000
+    }, (response) => {
+      let body = '';
+      response.setEncoding('utf8');
+      response.on('data', (chunk) => { body += chunk; });
+      response.on('end', () => {
+        try {
+          const health = JSON.parse(body);
+          if (response.statusCode !== 200 || health.status !== 'ok' || health.liveTradingEnabled !== false) {
+            reject(new Error('health_check_unexpected_response'));
+            return;
+          }
+          resolve();
+        } catch {
+          reject(new Error('health_check_invalid_response'));
+        }
+      });
+    });
+    request.on('timeout', () => request.destroy(new Error('health_check_timeout')));
+    request.on('error', reject);
+  });
+}
+
+async function closeServer(server) {
+  if (!server || !server.listening) return;
+  await new Promise((resolve, reject) => {
+    server.close((error) => error ? reject(error) : resolve());
+    // This listener only accepts local diagnostic traffic; do not leave it alive on close errors.
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+  });
+}
+
+async function runDiagnostic() {
+  const versions = process.versions;
+  mark(
+    `runtime node=${versions.node} platform=${process.platform} arch=${process.arch} abi=${versions.modules || 'none'} napi=${versions.napi || 'none'}`,
+    'observed'
+  );
+
+  let configModule;
+  let appModule;
+  let Database;
+  let databaseModule;
+  const startupImports = [
+    ['logger-import', '../backend/logging/logger'],
+    ['market-import', '../backend/market'],
+    ['intelligence-import', '../backend/intelligence'],
+    ['operational-state-import', '../backend/system/operational-state'],
+    ['sessions-import', '../backend/auth/sessions'],
+    ['wallet-import', '../backend/wallet/view'],
+    ['telegram-import', '../backend/telegram/gateway'],
+    ['scheduler-import', '../backend/system/autonomy-scheduler']
+  ];
+
+  if (!await runStage('configuration-module-import', () => { configModule = require('../backend/config'); })) return;
+  if (!await runStage('application-module-import', () => { appModule = require('../backend/app'); })) return;
+  if (!await runStage('native-sqlite-module-load', () => { Database = require('better-sqlite3'); })) return;
+  if (!await runStage('database-module-import', () => { databaseModule = require('../backend/db'); })) return;
+  for (const [stage, modulePath] of startupImports) {
+    if (!await loadModule(stage, modulePath)) return;
   }
-}
+  if (!await loadModule('entrypoint-import', '../backend/index')) return;
 
-let config;
-if (!loadStage('configuration-parse', () => {
-  config = require('../backend/config').createConfig();
-})) {
-  process.exitCode = 1;
-  process.exit();
-}
+  let rawDb;
+  if (!await runStage('sqlite-memory-open', () => { rawDb = new Database(':memory:'); })) return;
+  const queryOk = await runStage('sqlite-memory-query', () => {
+    const row = rawDb.prepare('SELECT 1 AS value').get();
+    if (row?.value !== 1) throw new Error('sqlite_query_unexpected_result');
+  });
+  const rawCloseOk = await runStage('sqlite-memory-close', () => rawDb.close());
+  if (!queryOk || !rawCloseOk) return;
 
-async function checkSqliteStartup() {
-  mark('sqlite-native-open-and-migrations', 'begin');
-  let db;
-  try {
-    // Exercise the actual native addon and migration runner without touching DATABASE_URL,
-    // a mounted volume, or any existing/production database.
-    db = await require('../backend/db').initializeDatabase(':memory:');
-    const operationalState = db.prepare(
+  let config;
+  const configOk = await runStage('configuration-parse', () => {
+    // Override the configured database and disable all autonomous/Telegram behavior. The config
+    // object may contain secrets, so it is kept in memory and is never serialized or logged.
+    config = configModule.createConfig({
+      DATABASE_URL: ':memory:',
+      TRYN_SYSTEM_MODE: 'PAPER',
+      TRYN_TELEGRAM_DRIVER: 'off',
+      TRYN_AUTONOMY_ENABLED: 'false'
+    });
+    if (config.databaseUrl !== ':memory:' || config.systemMode === 'LIVE') {
+      throw new Error('diagnostic_config_not_isolated');
+    }
+  });
+  if (!configOk) return;
+
+  let migrationDb;
+  if (!await runStage('isolated-migrations-open', () => {
+    // Never pass config.databaseUrl here: migrations are restricted to a fresh in-memory DB.
+    migrationDb = new Database(':memory:');
+    migrationDb.pragma('journal_mode = WAL');
+    migrationDb.pragma('foreign_keys = ON');
+  })) return;
+
+  const migrationsOk = await runStage('isolated-migrations-apply', () => {
+    databaseModule.runMigrations(migrationDb);
+    const state = migrationDb.prepare(
       "SELECT value FROM system_metadata WHERE key = 'operational_state'"
     ).get();
-    if (operationalState?.value !== 'OFF') throw new Error('unexpected_initial_state');
-  } catch {
-    // Do not print the exception: native-loader and configuration messages can expose paths.
-    mark('sqlite-native-open-and-migrations', 'failed');
-    process.exitCode = 1;
+    if (state?.value !== 'OFF') throw new Error('isolated_database_state_unexpected');
+  });
+  const migrationCloseOk = await runStage('isolated-migrations-close', () => migrationDb.close());
+  if (!migrationsOk || !migrationCloseOk) return;
+
+  let app;
+  if (!await runStage('application-construction', () => { app = appModule.createApp(config); })) return;
+
+  if (!process.argv.includes('--loopback')) {
+    mark('loopback-health', 'skipped');
+    mark('diagnostic-complete', 'ok');
     return;
   }
 
-  db.close();
-  mark('sqlite-native-open-and-migrations', 'ok');
-  mark('sqlite-memory-close', 'ok');
-  mark('diagnostic-complete', 'ok');
+  let server;
+  if (!await runStage('loopback-listener-start', async () => {
+    server = await new Promise((resolve, reject) => {
+      const candidate = app.listen(0, '127.0.0.1', () => resolve(candidate));
+      candidate.once('error', reject);
+    });
+  })) return;
+
+  const healthOk = await runStage('loopback-health-request', () => requestHealth(server));
+  const closeOk = await runStage('loopback-listener-close', () => closeServer(server));
+  if (healthOk && closeOk) mark('diagnostic-complete', 'ok');
 }
 
-checkSqliteStartup().catch(() => {
-  // The diagnostic's stage markers are the output; never echo unexpected errors.
+runDiagnostic().catch(() => {
+  // Keep unexpected errors secret-safe; the last checkpoint identifies the failed stage.
   mark('diagnostic-unexpected-failure', 'failed');
   process.exitCode = 1;
 });

@@ -1,4 +1,4 @@
-# Railway startup segmentation fault — Phase 7C diagnostics
+# Railway startup segmentation fault — Phase 7E diagnostics
 
 ## What is confirmed locally
 
@@ -14,24 +14,56 @@ Repository evidence:
 
 These local checks show the repository can start in this particular environment; they do not prove Railway used the same Node patch release, ABI, architecture, libc, build image, or native artifact. No Railway deployment logs/configuration/account were accessed for this investigation.
 
-## Collect a discriminating result from Railway (after separate user approval)
+## Run the diagnostic in Railway's actual runtime
 
-Do not run these steps automatically here: Railway configuration/log access or deployment would be an external action and has not been authorized for this diagnostic task. Once explicitly approved, inspect the already-existing failed deployment's **Build Logs** and **Deploy Logs**, plus the service's effective builder, package install command, selected Node version, architecture/base image, and any `RAILPACK_NODE_VERSION`, `devEngines.runtime`, `.nvmrc`, `.node-version`, `mise.toml`, or `.tool-versions` override. Do not reveal or copy environment values; only report whether relevant keys exist and their non-secret version/architecture settings.
+First inspect the failed deployment's **Build Logs** and **Deploy Logs** in the Railway dashboard. Record the selected Node version, builder/install process, and any available non-secret platform/build details; do not copy environment values into logs or chat.
 
-On the Railway service, use the Railway shell or an approved one-off diagnostic process to run:
+Railway documents `railway ssh` as running inside a deployed service container. For example, after linking the intended project/service/environment and confirming a target instance is running:
 
 ```sh
-node --version
-node -p "JSON.stringify({platform:process.platform,arch:process.arch,abi:process.versions.modules,napi:process.versions.napi})"
+railway ssh -- node --version
+railway ssh -- node -p "JSON.stringify({platform:process.platform,arch:process.arch,abi:process.versions.modules,napi:process.versions.napi})"
+railway ssh -- node scripts/diagnose-railway-segfault.js
+railway ssh -- node scripts/diagnose-railway-segfault.js --loopback
+```
+
+`railway run <command>` and `railway shell` run locally with service variables; they do **not** execute inside Railway's container. Do not use them as evidence about the deployed native runtime. See [Railway SSH](https://docs.railway.com/cli/ssh), [Railway Run](https://docs.railway.com/cli/run), and [Railway Shell](https://docs.railway.com/cli/shell).
+
+The second probe command adds only a listener on `127.0.0.1` and ephemeral port 0, requests `/api/health` locally, then closes it. It does not bind Railway's public interface or injected port. It constructs the app without the production DB, scheduler, or Telegram gateway and does not call `startServer()`.
+
+### Can the existing failed deployment run this?
+
+Only if the target container is currently running/reachable **and** already contains `scripts/diagnose-railway-segfault.js`. A stopped/failed container cannot be assumed SSH-accessible; Railway's documented SSH command connects to a deployed container, and there is no documented offline exec facility for a stopped container. During a crash loop SSH might catch a running interval, but this is not guaranteed and the probe must exist in that image. If a previous deployment is still running, SSH tests that previous running image—not the stopped failed deployment. See [Deployment actions](https://docs.railway.com/deployments/deployment-actions) and [deployment states](https://docs.railway.com/deployments/reference).
+
+Thus, unless the existing image already includes this script and a container remains up long enough, the practical way to run these checkpoints in Railway is a **new deployment** of a revision containing the diagnostic script. The current production command remains `npm start` (`node backend/index.js`); it does not invoke the probe, and no Railway config-as-code file overrides it. For a diagnostic-only deployment, temporarily set the Railway service's Start Command to exactly:
+
+```sh
 node scripts/diagnose-railway-segfault.js
 ```
 
-The script deliberately ignores `DATABASE_URL` and opens only `:memory:`. Its synchronous `TRYN_DIAG` markers record the last completed stage before any native segfault, without printing exceptions, env values, or credentials. If an early stage is not reached, failure is in import/native loading before that checkpoint. If all imports/config parse succeed but `sqlite-native-open-and-migrations` does not complete, the failure is narrowed to native SQLite initialization or the bundled SQLite/migration work. If every marker through `diagnostic-complete` appears, the issue is later in the real server startup or environment/service lifecycle; the actual startup logs then need further review.
+Do not change `package.json`'s `start` script. This command runs the existing in-memory probe and exits; it does not keep the web service online, so use it only for a controlled diagnostic window. After collecting the `TRYN_DIAG` output, restore the service Start Command to `npm start` before deploying the normal service again. A revision containing the probe must first be available to Railway; changing the command on the existing image cannot make an absent script appear. This task does not change Railway settings or deploy. A diagnostic deployment consumes normal build/runtime usage and may restart the service or incur brief downtime; exact cost depends on the Railway plan, credit balance, and runtime, which were not inspected. Do not deploy merely to test the hypothesis.
 
-If this environment reproduces a crash, preserve the exact Node version, `platform`, `arch`, ABI/N-API versions, package-lock revision, final stage marker, build logs indicating whether a prebuild was used or native compilation occurred, and the signal/exit status. Do not infer “SQLite caused it” merely from the dependency list or the message.
+For the current failed deployment specifically, the probe files are uncommitted in this workspace, so that existing image cannot contain these changes by virtue of this work. It cannot run the probe as-is without either an already-running image that independently has the script or a deployment of a revision containing it. This task did not deploy.
 
-If the probe passes on Railway but `npm start` still crashes, compare the recorded runtime/build facts and then run the server with the same non-secret configuration, while keeping Telegram off, autonomy disabled, PAPER mode, and a disposable database. The currently observed service may hold a pre-existing operational state on its volume; never point a diagnostic at that volume or invoke state-changing routes.
+The minimum local change is limited to the existing diagnostic script, its focused test, and this guide; it adds no dependencies and changes no application startup behavior or Railway configuration.
+
+## Checkpoint interpretation
+
+Each line is synchronously written as `TRYN_DIAG stage=<stage> result=<begin|ok|failed|skipped|observed>`. The last `begin` without an `ok` (or a `failed` marker) identifies where execution stopped:
+
+- `runtime`: safe Node/platform/ABI facts; no environment values are printed.
+- `configuration-module-import`, `application-module-import`, `database-module-import`, and the service import checkpoints isolate JavaScript import/evaluation stages. The config import calls dotenv's normal loader but emits no config or env contents.
+- `native-sqlite-module-load`: loading the native addon independently of an open connection.
+- `sqlite-memory-open`, `sqlite-memory-query`, `sqlite-memory-close`: native connection/open, minimal SQL execution, and close are independently exercised against literal `:memory:`.
+- `configuration-parse`: calls config construction with explicit PAPER, Telegram-off, scheduler-off, and `DATABASE_URL=:memory:` overrides; it does not print the returned object. No production config DB URL is passed to initialization.
+- `isolated-migrations-open`, `isolated-migrations-apply`, and `isolated-migrations-close`: opens a separate in-memory SQLite database, runs the real migration function, verifies its initial operational state is OFF, and closes it.
+- `application-construction`: builds Express app/routes only; it does not create providers, start trading, or open a persistent DB.
+- `loopback-listener-start`, `loopback-health-request`, `loopback-listener-close`: optional local-only HTTP check. By default this section is `skipped`.
+
+A segfault before/at native load strongly narrows attention to module loading/runtime compatibility; a crash at open/query/close narrows it further to the native SQLite operation. `isolated-migrations-open` separately tests the connection and SQLite pragmas; `isolated-migrations-apply` runs schema migration work. A failure during migration application could be migration logic or SQLite behavior. If every stage succeeds but the normal process still segfaults, the cause lies in an unexercised path or interaction—e.g. production DB open/migrations, pre-listener service construction, polling, scheduler, or Railway lifecycle—and is not resolved by this probe. The probe's failure stage is evidence, not by itself proof of a unique root cause.
+
+Preserve the complete `TRYN_DIAG` output, process exit status/signal, exact target instance/deployment identity, runtime version/platform/architecture/ABI, and relevant Build/Deploy log excerpt with secrets redacted. Do not infer “SQLite caused it” merely from the dependency list or the bare segmentation-fault line.
 
 ## Safety and scope
 
-The diagnostic does not contact external providers. Importing `backend/config` invokes dotenv loading, and `createConfig()` constructs a config object that can contain environment-provided secrets; the probe neither prints those values nor passes them to a provider. It checks configuration parsing without logging config objects. It uses only an in-memory database and confirms the new database's operational state remains OFF. It does not bind a port, start Telegram, start the scheduler, access Railway, modify a production database, enable LIVE trading, deploy, or change billing. Remain stopped before any Railway or public-network action until the user separately approves it.
+The probe reads no environment values for output and never passes `config.databaseUrl` to a DB initializer; the only database path is the literal `:memory:` passed to the native constructor. It tests a plain `SELECT 1`, actual migrations in memory, and verifies that isolated new state is OFF. It does not start `startServer()`, Telegram polling, autonomy timers, market execution, wallet operations, or trading. The optional HTTP listener binds only to loopback on an OS-assigned ephemeral port. It neither deploys nor changes Railway settings/billing. Imports may load modules and config may hold secrets in memory, but neither are serialized or logged. The probe does not alter application runtime behavior or contact external providers.
