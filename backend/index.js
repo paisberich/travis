@@ -4,6 +4,8 @@ const { initializeDatabase } = require('./db');
 const { createLogger } = require('./logging/logger');
 const { createMarketIntelligence } = require('./market');
 
+const BIND_HOST = '0.0.0.0';
+
 async function startServer() {
   const config = createConfig();
   const logger = createLogger(config.logLevel);
@@ -14,8 +16,8 @@ async function startServer() {
   app.locals.db = db;
   app.locals.logger = logger;
 
-  app.listen(config.apiPort, () => {
-    logger.info(`TRYN phase 2 market intelligence running on http://localhost:${config.apiPort}`);
+  app.listen(config.apiPort, BIND_HOST, () => {
+    logger.info(`TRYN phase 2 market intelligence running on http://${BIND_HOST}:${config.apiPort}`);
   });
 
   return app;
@@ -29,5 +31,6 @@ if (require.main === module) {
 }
 
 module.exports = {
-  startServer
+  startServer,
+  BIND_HOST
 };

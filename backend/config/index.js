@@ -17,6 +17,23 @@ function numericSetting(env, name, fallback, { min = 0, max = Number.MAX_SAFE_IN
   return value;
 }
 
+function apiPortSetting(env) {
+  const configured = [
+    ['TRYN_API_PORT', env.TRYN_API_PORT],
+    ['PORT', env.PORT]
+  ].find(([, value]) => value !== undefined && String(value).trim() !== '');
+  const [name, raw] = configured || ['API port', 4100];
+  const text = String(raw).trim();
+  if (!/^\d+$/.test(text)) {
+    throw new Error(`${name} must be a decimal integer between 1 and 65535.`);
+  }
+  const port = Number(text);
+  if (!Number.isSafeInteger(port) || port < 1 || port > 65_535) {
+    throw new Error(`${name} must be a decimal integer between 1 and 65535.`);
+  }
+  return port;
+}
+
 function validateSystemMode(mode) {
   const normalized = String(mode || 'PAPER').trim().toUpperCase();
 
@@ -55,7 +72,7 @@ function createConfig(overrides = {}) {
 
   return {
     nodeEnv: env.NODE_ENV || 'development',
-    apiPort: Number(env.TRYN_API_PORT || 4100),
+    apiPort: apiPortSetting(env),
     logLevel: env.TRYN_LOG_LEVEL || 'info',
     systemMode,
     databaseUrl,
