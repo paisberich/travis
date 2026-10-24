@@ -53,6 +53,21 @@ function numericSetting(env, name, fallback, { min = 0, max = Number.MAX_SAFE_IN
   return value;
 }
 
+function apiPortSetting(env) {
+  // Keep the explicit deployment override, platform fallback and local default easy to audit.
+  const raw = env.TRYN_API_PORT || env.PORT || 4100;
+  const name = env.TRYN_API_PORT ? 'TRYN_API_PORT' : env.PORT ? 'PORT' : null;
+  const text = String(raw).trim();
+  if (!/^\d+$/.test(text)) {
+    throw new Error(`${name || 'API port'} must be a decimal integer between 1 and 65535.`);
+  }
+  const value = Number(text);
+  if (!Number.isSafeInteger(value) || value < 1 || value > 65_535) {
+    throw new Error(`${name || 'API port'} must be a decimal integer between 1 and 65535.`);
+  }
+  return value;
+}
+
 function validateSystemMode(mode) {
   const normalized = String(mode || 'PAPER').trim().toUpperCase();
 
@@ -113,9 +128,8 @@ function createConfig(overrides = {}) {
 
   return {
     nodeEnv: env.NODE_ENV || 'development',
-    // TRYN_API_PORT wins; PORT is honoured so a managed host that injects its own port can run
-    // the backend without an extra configuration step.
-    apiPort: Number(env.TRYN_API_PORT || env.PORT || 4100),
+    // TRYN_API_PORT is explicitly configurable for panels that do not inject PORT.
+    apiPort: apiPortSetting(env),
     logLevel: env.TRYN_LOG_LEVEL || 'info',
     systemMode,
     databaseUrl,

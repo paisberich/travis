@@ -1,5 +1,66 @@
 TRYN — Agent Handoff Log
 
+Handoff ID: HO-014
+
+* Date: 2026-10-23
+* Task ID: TRYN Wispbyte assigned-port configuration
+* From: Buffy (Freebuff agent)
+* To: project owner / next TRYN engineering agent
+* Status: OPEN
+
+Objective
+
+Safely configure the existing Express backend to bind Wispbyte's assigned port where no `PORT` or `TRYN_API_PORT` environment value is supplied automatically, preserving local port 4100 and validating the port value.
+
+Repository state before edits
+
+* Branch: `feat/phase7-zero-cost-hosting`
+* HEAD: `3860934b1098b8941e4558b45fd9f01dfc394c7d` (`Add isolated Railway startup checkpoints`)
+* The working tree already contained extensive staged, unstaged, and untracked work, including a staged archive rename set and changes to backend, tests, docs, frontend, and `data/`. These pre-existing changes were preserved.
+* A dedicated branch `fix/wispbyte-port-binding` was created from the starting branch without committing or staging files.
+
+Evidence and implementation
+
+* Existing config selected `TRYN_API_PORT || PORT || 4100` without validating values, and `backend/index.js` already explicitly binds Express to `0.0.0.0` through `app.listen(config.apiPort, BIND_HOST, ...)`.
+* Wispbyte official [static website guide](https://wispbyte.com/kb/static-web-server) tells users to find and copy the server port; its documented example binds to `0.0.0.0`. [Startup settings](https://wispbyte.com/kb/startup-settings) documents panel startup configuration. The official material reviewed does not promise automatic `PORT` injection, or prove that an assigned port alone guarantees public reachability/forwarding.
+* Previous runtime observation supplied by the owner found both `PORT` and `TRYN_API_PORT` NOT_SET on Wispbyte; this is an owner-provided observation, not a new runtime test here.
+* Changed `backend/config/index.js` to select `TRYN_API_PORT`, then `PORT`, then `4100`, with strict decimal-integer validation in the valid TCP port range 1–65535. Invalid values now produce a clear error naming the configured variable.
+* Kept server binding explicit on `0.0.0.0`; added/updated port config tests for local default, precedence, assigned port, and invalid inputs. The child-process port test now simulates the Wispbyte scenario with only `TRYN_API_PORT` set and `PORT` absent.
+* Updated `docs/deployment.md` to instruct configuring `TRYN_API_PORT` to the Wispbyte panel-assigned port if no environment value is injected, and warns that app port configuration does not confirm network mapping/reachability.
+
+Files changed for HO-014
+
+* `backend/config/index.js`
+* `tests/phase5-oracle-readiness.test.js`
+* `docs/deployment.md`
+* This handoff entry in `coordination/HANDOFF.md`
+
+Verification
+
+* `node --test tests/phase5-oracle-readiness.test.js` — **22 passed, 0 failed** after the port validator correction; port-specific tests pass for precedence, 1–65535 validation, local default 4100, and a child process configured with `TRYN_API_PORT` while `PORT` is absent.
+* Final pre-commit verification: focused port tests **3/3 passed**; related archived Railway/hosting tests **10/10 passed**; full `npm test` **466/466 passed**. The archived diagnostic path and hosting-documentation assertion maintenance fixes remain separate from the port-binding commit scope.
+* `git diff --check && git diff --cached --check` passed.
+* No secret values were read or emitted. No hosting setting was changed, and no deployment or external network/API call was made.
+* Existing safety defaults were not changed: PAPER remains default, LIVE remains rejected, and Telegram polling retains its explicit-off-by-default behavior.
+
+Current state and uncertainty
+
+* Required deployment configuration if Wispbyte does not inject port env: set `TRYN_API_PORT` in Wispbyte's startup/environment settings to the exact port displayed by the panel, e.g. `14677`; do not set a Wispbyte-specific literal in general application code.
+* External reachability remains unverified: provider documentation and this source change cannot establish whether the Wispbyte panel routes the assigned port to public ingress, whether extra forwarding is necessary, or whether the selected server type permits the chosen HTTP service. Verify that mapping with Wispbyte panel configuration/official support docs before claiming public deployment success. No deployment is authorized by this task.
+
+Required next action
+
+The full suite and focused checks are green. Commit only the Wispbyte port-binding hunks from `backend/config/index.js`, `tests/phase5-oracle-readiness.test.js`, `docs/deployment.md`, and this HO-014 entry on `fix/wispbyte-port-binding`; leave all other staged/unstaged/untracked work untouched. Public Wispbyte reachability remains unverified.
+
+Acceptance criteria
+
+* `TRYN_API_PORT` supports explicit assigned port; `PORT` fallback continues to work; absent values preserve local 4100.
+* Invalid values fail config creation clearly; the listener binds to `0.0.0.0`.
+* Focused readiness passes; the full suite must be green before a narrowly scoped commit. No external deployment occurs.
+
+⸻
+
+
 Purpose
 
 This file records asynchronous handoffs between development agents.

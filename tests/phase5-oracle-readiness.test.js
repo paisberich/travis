@@ -259,13 +259,29 @@ test('the shutdown controller stops a running Telegram polling heartbeat', async
 // Port resolution and explicit binding (config level)
 // ---------------------------------------------------------------------------
 
-test('port precedence stays TRYN_API_PORT || PORT || 4100 and the bind host is explicit', () => {
-  assert.equal(createConfig({ TRYN_API_PORT: '4100', PORT: '4200' }).apiPort, 4100);
+test('port precedence uses explicit TRYN_API_PORT, then PORT, then local default 4100', () => {
+  assert.equal(createConfig({ TRYN_API_PORT: '14677', PORT: '4200' }).apiPort, 14677);
   assert.equal(createConfig({ TRYN_API_PORT: '', PORT: '4200' }).apiPort, 4200);
   assert.equal(createConfig({ TRYN_API_PORT: '', PORT: '' }).apiPort, 4100);
+  assert.equal(createConfig({ TRYN_API_PORT: ' 14677 ' }).apiPort, 14677);
   assert.equal(BIND_HOST, '0.0.0.0');
   assert.equal(typeof SHUTDOWN_TIMEOUT_MS, 'number');
   assert.ok(SHUTDOWN_TIMEOUT_MS > 0);
+});
+
+test('invalid listen-port values fail config creation with the responsible variable named', () => {
+  for (const value of ['0', '65536', '-1', '1.5', 'NaN', '0x1234', '14677/tcp']) {
+    assert.throws(
+      () => createConfig({ TRYN_API_PORT: value, PORT: '4200' }),
+      /TRYN_API_PORT must be a decimal integer between 1 and 65535/
+    );
+  }
+  for (const value of ['0', '65536', '1.5', 'NaN']) {
+    assert.throws(
+      () => createConfig({ TRYN_API_PORT: '', PORT: value }),
+      /PORT must be a decimal integer between 1 and 65535/
+    );
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -398,12 +414,18 @@ test('SIGTERM shuts the real server down gracefully with exit code 0 and logs no
   }
 });
 
-test('SIGINT shuts down with exit code 0 and PORT (provider-injected) is honoured', async () => {
+test('SIGINT shuts down cleanly with a panel-configured TRYN_API_PORT when PORT is absent', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tryn-readiness-'));
   const databasePath = path.join(dir, 'tryn.db');
   const port = await freePort();
-  // Only PORT is set — no TRYN_API_PORT — exactly the managed-host scenario.
-  const proc = spawnBackend(childEnv({ port, databasePath, portVar: 'PORT' }));
+  // Wispbyte runtime observation showed neither port variable was injected, so configure only
+  // TRYN_API_PORT and verify the process binds that panel-assigned port.
+  const proc = spawnBackend(childEnv({
+    port,
+    databasePath,
+    portVar: 'TRYN_API_PORT',
+    extra: { PORT: '' }
+  }));
   try {
     await waitForHealth(port, proc);
     assert.match(proc.getStdout(), new RegExp(`TRYN running on http://0\\.0\\.0\\.0:${port}\\b`));

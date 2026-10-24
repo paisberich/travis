@@ -166,7 +166,8 @@ document; none are committed to Git** (`.env*` is gitignored except the placehol
 | `TRYN_TELEGRAM_DRIVER` | `polling` (default is `off`) | Explicit opt-in to outbound polling. With `off` (the test default) no network polling starts. |
 | `TRYN_CONTROL_TOKEN` | secret | Operator credential for every state-changing route. If unset, those routes answer `503 control_disabled` (fail-closed, not open). |
 | `TRYN_SYSTEM_MODE` | `PAPER` (the default) | Operational mode. `LIVE` is rejected by configuration validation at startup — live trading stays disabled. |
-| `PORT` | injected by the platform on PaaS hosts; on the VM either leave unset or match Caddy's target (default `4100`) | Port precedence in `backend/config` is `TRYN_API_PORT` → `PORT` → `4100`. On a managed host that injects `PORT`, leave `TRYN_API_PORT` unset so the injected value wins. |
+| `TRYN_API_PORT` | optional; use the platform-assigned port only when the host does not supply `PORT`; otherwise leave unset | Explicit HTTP listen port. Must be a decimal integer from `1` through `65535`. Takes precedence over `PORT`, then defaults to `4100`. |
+| `PORT` | platform-provided when available; on Wispbyte, do not assume it is injected | Fallback HTTP listen port when `TRYN_API_PORT` is unset. If Wispbyte does not set it, configure `TRYN_API_PORT` in the server's startup/environment settings to the assigned port (for example, `14677`). The application binds to `0.0.0.0`; a configured port alone does not establish external reachability or panel port mapping. |
 
 Recommended (optional) keys, names only: `TRYN_LOG_LEVEL`, `TRYN_MINIAPP_SESSION_TTL_MS`,
 `HELIUS_API_KEY` / `HELIUS_RPC_URL` / `SOLANA_RPC_URL` / `WALLET_PUBLIC_KEY` for the read-only
