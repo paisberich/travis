@@ -25,6 +25,7 @@ const {
 } = require('../backend/index');
 const { createConfig } = require('../backend/config');
 const { createTelegramGateway } = require('../backend/telegram/gateway');
+const { MIGRATIONS } = require('../backend/db');
 
 const ROOT = path.resolve(__dirname, '..');
 
@@ -516,7 +517,7 @@ test('the database and its migrations survive a controlled restart', async () =>
     const reader = new Database(databasePath, { readonly: true });
     const applied = reader.prepare('SELECT id FROM schema_migrations ORDER BY id').all().map((row) => row.id);
     reader.close();
-    assert.equal(applied.length, 7, 'all seven migrations are recorded exactly once');
+    assert.deepEqual(applied, MIGRATIONS.map((migration) => migration.id), 'all migrations are recorded exactly once');
 
     // Second run over the same file: migrations re-run as no-ops and the service comes back.
     const portTwo = await freePort();

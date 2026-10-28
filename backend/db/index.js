@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const Database = require('better-sqlite3');
 
-const CURRENT_SCHEMA_VERSION = '7';
+const CURRENT_SCHEMA_VERSION = '9';
 
 /**
  * Ordered, additive migrations.
@@ -307,6 +307,78 @@ const MIGRATIONS = [
       )`,
       `CREATE INDEX IF NOT EXISTS idx_miniapp_sessions_expires
         ON miniapp_sessions(expires_at)`
+    ]
+  },
+  {
+    id: '0008-phase9-paper-cycle',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS paper_orders (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        position_id INTEGER,
+        decision_record_id INTEGER,
+        token_address TEXT,
+        side TEXT NOT NULL CHECK (side IN ('buy', 'sell')),
+        simulated INTEGER NOT NULL DEFAULT 1 CHECK (simulated = 1),
+        status TEXT NOT NULL CHECK (status IN ('filled')),
+        requested_quantity REAL NOT NULL,
+        filled_quantity REAL NOT NULL,
+        reference_price_usd REAL,
+        fill_price_usd REAL NOT NULL,
+        fee_usd REAL NOT NULL,
+        origin TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        idempotency_key TEXT,
+        closes_position INTEGER
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_paper_orders_position ON paper_orders(position_id, id)`,
+      `CREATE INDEX IF NOT EXISTS idx_paper_orders_decision ON paper_orders(decision_record_id, id)`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_paper_orders_idempotency_key
+        ON paper_orders(idempotency_key) WHERE idempotency_key IS NOT NULL`,
+      (db) => addColumnIfMissing(db, 'paper_fills', 'order_id', 'INTEGER'),
+      (db) => addColumnIfMissing(db, 'paper_positions', 'remaining_quantity', 'REAL'),
+      `UPDATE paper_positions SET remaining_quantity = CASE WHEN status = 'closed' THEN 0 ELSE quantity END
+        WHERE remaining_quantity IS NULL`,
+      (db) => {
+        const legacyFills = db.prepare(`SELECT id, position_id, token_address, side, simulated,
+          quantity, reference_price_usd, price_usd, fee_usd, executed_at
+          FROM paper_fills WHERE order_id IS NULL AND simulated = 1 AND side IN ('buy', 'sell') ORDER BY id`).all();
+        const insert = db.prepare(`INSERT INTO paper_orders (
+          position_id, decision_record_id, token_address, side, simulated, status,
+          requested_quantity, filled_quantity, reference_price_usd, fill_price_usd,
+          fee_usd, origin, created_at
+        ) VALUES (@positionId, NULL, @tokenAddress, @side, 1, 'filled', @quantity, @quantity,
+          @referencePriceUsd, @fillPriceUsd, @feeUsd, 'legacy_migration', @createdAt)`);
+        const link = db.prepare('UPDATE paper_fills SET order_id = ? WHERE id = ? AND order_id IS NULL');
+        for (const fill of legacyFills) {
+          const order = insert.run({
+            positionId: fill.position_id, tokenAddress: fill.token_address, side: fill.side,
+            quantity: fill.quantity, referencePriceUsd: fill.reference_price_usd,
+            fillPriceUsd: fill.price_usd, feeUsd: fill.fee_usd, createdAt: fill.executed_at
+          });
+          link.run(Number(order.lastInsertRowid), fill.id);
+        }
+      },
+      `CREATE TABLE IF NOT EXISTS risk_state_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        previous_engaged INTEGER,
+        engaged INTEGER NOT NULL CHECK (engaged IN (0, 1)),
+        reason TEXT,
+        actor TEXT NOT NULL,
+        source TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_risk_state_events_created ON risk_state_events(created_at DESC)`,
+      `INSERT OR IGNORE INTO system_metadata (key, value) VALUES ('risk_state_bootstrap', 'initialized')`,
+      `INSERT OR IGNORE INTO system_metadata (key, value) VALUES ('risk_state_bootstrap_origin', 'existing')`
+    ]
+  },
+  {
+    id: '0009-trusted-observation-provenance',
+    statements: [
+      (db) => addColumnIfMissing(db, 'market_observations', 'provider_fetched_at', 'TEXT'),
+      (db) => addColumnIfMissing(db, 'market_observations', 'quality_status', 'TEXT'),
+      (db) => addColumnIfMissing(db, 'market_observations', 'cache_state', 'TEXT'),
+      (db) => addColumnIfMissing(db, 'market_observations', 'provenance', 'TEXT')
     ]
   }
 ];

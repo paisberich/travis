@@ -29,6 +29,7 @@ const {
 } = require('../backend/intelligence');
 
 const TOKEN_ADDRESS = 'So11111111111111111111111111111111111111112';
+const OTHER_TOKEN_ADDRESS = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
 const PAIR_ADDRESS = '11111111111111111111111111111111';
 
 function iso(offsetMs = 0) {
@@ -123,8 +124,29 @@ function observationFor(tokenAddress, priceUsd, at, liquidityUsd = null) {
     priceUsd,
     liquidityUsd,
     observedAt: new Date(at).toISOString(),
+    providerFetchedAt: new Date(at).toISOString(),
+    qualityStatus: 'good',
+    cacheState: 'fresh',
+    provenance: 'hardening_test',
     source: 'hardening_test'
   };
+}
+
+function openTestPosition(manager, { decision = decisionFixture(), candidate = makeCandidate(), writeAudit = null } = {}) {
+  const at = Date.now();
+  const observedAt = new Date(at).toISOString();
+  const eligibleCandidate = {
+    ...candidate,
+    timestamps: { ...candidate.timestamps, providerFetchedAt: observedAt, observedAt }
+  };
+  return manager.openPosition({
+    decision,
+    candidate: eligibleCandidate,
+    vector: extractFeatures(eligibleCandidate, { now: at }),
+    entryObservation: observationFor(candidate.token.address, candidate.market.priceUsd, at, candidate.market.liquidityUsd),
+    at,
+    ...(writeAudit ? { writeAudit } : {})
+  });
 }
 
 /** Pipeline with an injected clock so every lifecycle step is deterministic. */
@@ -172,7 +194,7 @@ test('M-9: an exit with known pool depth charges measured impact, never zero', a
   await withDatabase((db) => {
     const priceSource = createPriceSource({ db, maxAgeMs: 3_600_000 });
     const manager = createPositionManager({ db, priceSource, riskGate: riskGateFor() });
-    const opened = manager.openPosition({ decision: decisionFixture(), vector: extractFeatures(makeCandidate()) });
+    const opened = openTestPosition(manager);
     assert.equal(opened.opened, true);
     const quantity = opened.fill.quantity;
 
@@ -199,7 +221,7 @@ test('M-9: a shallower exit pool always costs more than a deeper one at the same
     const vector = extractFeatures(makeCandidate());
 
     function exitAt(depthUsd) {
-      const opened = manager.openPosition({ decision: decisionFixture(), vector });
+      const opened = openTestPosition(manager, { candidate: makeCandidate() });
       assert.equal(opened.opened, true, `entry rejected: ${opened.reason}`);
       const closed = manager.closePosition(opened.position.id, {
         observation: observationFor(TOKEN_ADDRESS, 2, Date.now(), depthUsd),
@@ -237,7 +259,7 @@ test('M-9: an exit without pool depth charges the documented fallback instead of
   await withDatabase((db) => {
     const priceSource = createPriceSource({ db, maxAgeMs: 3_600_000 });
     const manager = createPositionManager({ db, priceSource, riskGate: riskGateFor() });
-    const opened = manager.openPosition({ decision: decisionFixture(), vector: extractFeatures(makeCandidate()) });
+    const opened = openTestPosition(manager);
     assert.equal(opened.opened, true);
 
     const closed = manager.closePosition(opened.position.id, {
@@ -262,7 +284,7 @@ test('M-9: a configured exit-depth policy rejects the exit instead of guessing',
       riskGate: riskGateFor(),
       requireExitLiquidity: true
     });
-    const opened = manager.openPosition({ decision: decisionFixture(), vector: extractFeatures(makeCandidate()) });
+    const opened = openTestPosition(manager);
     assert.equal(opened.opened, true);
 
     const refused = manager.closePosition(opened.position.id, {
@@ -285,7 +307,7 @@ test('M-9: a configured exit-depth policy rejects the exit instead of guessing',
 
 test('M-9: the exit-depth policy is enforced end to end on the paper close route', async () => {
   await withDatabase(async (db) => {
-    const { pipeline, config } = clockedPipeline({
+    const { pipeline, config, now } = clockedPipeline({
       db,
       configOverrides: { TRYN_PAPER_REQUIRE_EXIT_LIQUIDITY: 'true' }
     });
@@ -295,9 +317,10 @@ test('M-9: the exit-depth policy is enforced end to end on the paper close route
     const positionId = bought.evaluations[0].execution.position.id;
 
     // A trusted price with no pool depth is not enough under this policy.
-    pipeline.priceSource.recordObservation({ tokenAddress: TOKEN_ADDRESS, priceUsd: 2, observedAt: iso(500), source: 'thin_feed' });
+    const thinObservation = pipeline.priceSource.recordObservation({ tokenAddress: TOKEN_ADDRESS, priceUsd: 2, observedAt: new Date(now()).toISOString(), providerFetchedAt: new Date(now()).toISOString(), qualityStatus: 'good', cacheState: 'fresh', provenance: 'thin_feed', source: 'thin_feed' });
+    assert.equal(thinObservation.recorded, true);
     const refused = await withOperator(request(app).post(`/api/paper/positions/${positionId}/close`)).send({ reason: 'policy' });
-    assert.equal(refused.status, 409);
+    assert.equal(refused.status, 409, JSON.stringify(refused.body));
     assert.equal(refused.body.error, 'exit_liquidity_unavailable');
     assert.equal(pipeline.positions.getPosition(positionId).status, 'open');
 
@@ -306,7 +329,8 @@ test('M-9: the exit-depth policy is enforced end to end on the paper close route
       tokenAddress: TOKEN_ADDRESS,
       priceUsd: 2,
       liquidityUsd: 80_000,
-      observedAt: iso(600),
+      observedAt: new Date(now()).toISOString(),
+      providerFetchedAt: new Date(now()).toISOString(), qualityStatus: 'good', cacheState: 'fresh', provenance: 'deep_feed',
       source: 'deep_feed'
     });
     const allowed = await withOperator(request(app).post(`/api/paper/positions/${positionId}/close`)).send({ reason: 'policy' });
@@ -320,7 +344,7 @@ test('M-9: a round trip at an unchanged price is never free', async () => {
   await withDatabase((db) => {
     const priceSource = createPriceSource({ db, maxAgeMs: 3_600_000 });
     const manager = createPositionManager({ db, priceSource, riskGate: riskGateFor() });
-    const opened = manager.openPosition({ decision: decisionFixture(), vector: extractFeatures(makeCandidate()) });
+    const opened = openTestPosition(manager);
     assert.equal(opened.opened, true);
 
     const closed = manager.closePosition(opened.position.id, {
@@ -837,13 +861,52 @@ test('L-14: a position manager without a risk gate cannot open a position at all
   await withDatabase((db) => {
     const priceSource = createPriceSource({ db, maxAgeMs: 3_600_000 });
     const manager = createPositionManager({ db, priceSource });
-    const attempt = manager.openPosition({ decision: decisionFixture(), vector: extractFeatures(makeCandidate()) });
+    const attempt = openTestPosition(manager);
 
     assert.equal(attempt.opened, false);
     assert.equal(attempt.reason, 'risk_gate_unavailable');
     assert.equal(manager.getOpenPositions().length, 0);
     assert.equal(manager.getFills(1).length, 0);
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM paper_positions').get().n, 0);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM paper_fills').get().n, 0);
+    assert.equal(manager.account.availableCashUsd(), 1_000);
+  });
+});
+
+test('Phase 9: direct manager entries reject malformed and ineligible market candidates before writes', async () => {
+  await withDatabase((db) => {
+    const priceSource = createPriceSource({ db, maxAgeMs: 3_600_000 });
+    const manager = createPositionManager({ db, priceSource, riskGate: riskGateFor() });
+    const at = Date.now();
+    const base = makeCandidate({ observedAt: new Date(at).toISOString() });
+    const entryObservation = observationFor(TOKEN_ADDRESS, base.market.priceUsd, at, base.market.liquidityUsd);
+    const vector = extractFeatures(base, { now: at });
+    const variants = [
+      ['token_mismatch', (candidate) => { candidate.token.address = OTHER_TOKEN_ADDRESS; }],
+      ['invalid_token_address', (candidate) => { candidate.token.address = 'not-a-solana-address'; }],
+      ['missing_pair_address', (candidate) => { candidate.pair.address = null; }],
+      ['missing_provider', (candidate) => { candidate.provider.source = ''; }],
+      ['stale_provider_time', (candidate) => { candidate.timestamps.providerFetchedAt = new Date(at - 3_600_001).toISOString(); }],
+      ['future_observation_time', (candidate) => { candidate.timestamps.observedAt = new Date(at + 1).toISOString(); }],
+      ['degraded_quality', (candidate) => { candidate.dataQuality.status = 'degraded'; }],
+      ['stale_cache', (candidate) => { candidate.provider.cacheState = 'stale'; }],
+      ['filter_bypass', (candidate) => { candidate.filter.passed = true; candidate.market.liquidityUsd = 1; }],
+      ['missing_required_metric', (candidate) => { candidate.market.volume.h1 = null; }],
+      ['incomplete_quality_score', (candidate) => { candidate.dataQuality.completeness = 50; }],
+      ['missing_feature', (candidate) => { candidate.market.priceChange.m5 = null; }]
+    ];
+
+    for (const [name, mutate] of variants) {
+      const candidate = structuredClone(base);
+      mutate(candidate);
+      const attempt = manager.openPosition({
+        decision: decisionFixture(), candidate, vector, entryObservation, at
+      });
+      assert.equal(attempt.opened, false, name);
+      assert.equal(attempt.reason, 'market_candidate_ineligible', name);
+    }
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM paper_positions').get().n, 0);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM paper_orders').get().n, 0);
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM paper_fills').get().n, 0);
     assert.equal(manager.account.availableCashUsd(), 1_000);
   });
@@ -857,7 +920,10 @@ test('L-14: the manager refuses an entry the risk gate rejects', async () => {
       priceSource,
       riskGate: createRiskEngine({ systemMode: 'PAPER', killSwitch: true })
     });
-    const attempt = blocked.openPosition({ decision: decisionFixture(), vector: extractFeatures(makeCandidate()) });
+    const candidate = makeCandidate();
+    const at = Date.now();
+    const entryObservation = observationFor(TOKEN_ADDRESS, candidate.market.priceUsd, at, candidate.market.liquidityUsd);
+    const attempt = blocked.openPosition({ decision: decisionFixture(), candidate, vector: extractFeatures(candidate, { now: at }), entryObservation, at });
     assert.equal(attempt.opened, false);
     assert.equal(attempt.reason, 'risk_rejected');
     assert.equal(attempt.assessment.allowed, false);
@@ -867,7 +933,7 @@ test('L-14: the manager refuses an entry the risk gate rejects', async () => {
 
     // The refusal above is the gate: the identical input opens once the gate permits it.
     const permitted = createPositionManager({ db, priceSource, riskGate: riskGateFor() });
-    const opened = permitted.openPosition({ decision: decisionFixture(), vector: extractFeatures(makeCandidate()) });
+    const opened = permitted.openPosition({ decision: decisionFixture(), candidate, vector: extractFeatures(candidate, { now: at }), entryObservation, at });
     assert.equal(opened.opened, true);
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM paper_positions').get().n, 1);
   });

@@ -99,7 +99,8 @@ async function seedOpenAndClosed({ app, db, pipeline }) {
   pipeline.priceSource.recordObservation({
     tokenAddress: position.tokenAddress,
     priceUsd: 1.5,
-    observedAt: new Date(Date.now() + 1_000).toISOString(),
+    observedAt: new Date(Date.now() - 1_000).toISOString(),
+    providerFetchedAt: new Date(Date.now() - 1_000).toISOString(), qualityStatus: 'good', cacheState: 'fresh', provenance: 'trades_test',
     source: 'trades_test'
   });
   const closed = await request(app)

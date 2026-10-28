@@ -1,5 +1,8 @@
 const { DEFAULT_FEE_BPS, DEFAULT_SLIPPAGE_BPS, quoteSlippageBps, simulateFill } = require('./execution');
 const { createPaperAccount } = require('./account');
+const { DEFAULT_FILTERS, evaluateFilters } = require('../market/filters');
+const { extractFeatures } = require('../intelligence/features');
+const { address } = require('../market/normalize');
 
 const OPEN_STATUS = 'open';
 const CLOSED_STATUS = 'closed';
@@ -38,6 +41,7 @@ function toPosition(row) {
     entryPrice: row.entryPrice,
     currentPrice: row.currentPrice,
     quantity: row.quantity,
+    remainingQuantity: row.remainingQuantity,
     sizeUsd: row.sizeUsd,
     stopPrice: row.stopPrice,
     targetPrices: row.targetPrices,
@@ -56,7 +60,7 @@ function toPosition(row) {
 const POSITION_COLUMNS = `
   id, token_address AS tokenAddress, pair_address AS pairAddress, symbol, status,
   entry_price AS entryPrice, current_price AS currentPrice, quantity,
-  size_usd AS sizeUsd, stop_price AS stopPrice, target_prices_json AS targetPricesJson,
+  size_usd AS sizeUsd, remaining_quantity AS remainingQuantity, stop_price AS stopPrice, target_prices_json AS targetPricesJson,
   entry_fee_usd AS entryFeeUsd, exit_price AS exitPrice, exit_reason AS exitReason,
   realized_pnl_usd AS realizedPnlUsd, unrealized_pnl_usd AS unrealizedPnlUsd,
   opened_at AS openedAt, updated_at AS updatedAt, closed_at AS closedAt
@@ -88,7 +92,8 @@ function createPositionManager({
   requireRiskApproval = true,
   unknownDepthFallbackBps = DEFAULT_UNKNOWN_DEPTH_FALLBACK_BPS,
   requireExitLiquidity = false,
-  initialBalanceUsd = undefined
+  initialBalanceUsd = undefined,
+  candidateFilters = DEFAULT_FILTERS
 } = {}) {
   if (!db) throw new Error('A database connection is required for paper positions.');
 
@@ -105,7 +110,7 @@ function createPositionManager({
   const selectRecentByStatus = db.prepare(`SELECT ${POSITION_COLUMNS} FROM paper_positions WHERE status = ? ORDER BY opened_at DESC, id DESC LIMIT ?`);
   const selectOpenForToken = db.prepare(`SELECT ${POSITION_COLUMNS} FROM paper_positions WHERE status = 'open' AND token_address = ? LIMIT 1`);
   const selectFills = db.prepare(`
-    SELECT id, position_id AS positionId, side, simulated, reference_price_usd AS referencePriceUsd,
+    SELECT id, order_id AS orderId, position_id AS positionId, side, simulated, reference_price_usd AS referencePriceUsd,
       price_usd AS priceUsd, quantity, notional_usd AS notionalUsd, fee_usd AS feeUsd,
       slippage_bps AS slippageBps, slippage_usd AS slippageUsd, reason, executed_at AS executedAt
     FROM paper_fills WHERE position_id = ? ORDER BY id ASC
@@ -113,11 +118,11 @@ function createPositionManager({
 
   const insertPosition = db.prepare(`
     INSERT INTO paper_positions (
-      token_address, pair_address, symbol, status, entry_price, current_price, quantity,
+      token_address, pair_address, symbol, status, entry_price, current_price, quantity, remaining_quantity,
       size_usd, stop_price, target_prices_json, entry_fee_usd, unrealized_pnl_usd,
       ai_decision_json, risk_decision_json, features_json, opened_at, updated_at
     ) VALUES (
-      @tokenAddress, @pairAddress, @symbol, 'open', @entryPrice, @currentPrice, @quantity,
+      @tokenAddress, @pairAddress, @symbol, 'open', @entryPrice, @currentPrice, @quantity, @remainingQuantity,
       @sizeUsd, @stopPrice, @targetPricesJson, @entryFeeUsd, @unrealizedPnlUsd,
       @aiDecisionJson, @riskDecisionJson, @featuresJson, @openedAt, @updatedAt
     )
@@ -125,12 +130,42 @@ function createPositionManager({
 
   const insertFill = db.prepare(`
     INSERT INTO paper_fills (
-      position_id, token_address, side, simulated, reference_price_usd, price_usd,
+      order_id, position_id, token_address, side, simulated, reference_price_usd, price_usd,
       quantity, notional_usd, fee_usd, slippage_bps, slippage_usd, reason, executed_at
     ) VALUES (
-      @positionId, @tokenAddress, @side, 1, @referencePriceUsd, @priceUsd,
+      @orderId, @positionId, @tokenAddress, @side, 1, @referencePriceUsd, @priceUsd,
       @quantity, @notionalUsd, @feeUsd, @slippageBps, @slippageUsd, @reason, @executedAt
     )
+  `);
+  const insertOrder = db.prepare(`
+    INSERT INTO paper_orders (
+      position_id, decision_record_id, token_address, side, simulated, status,
+      requested_quantity, filled_quantity, reference_price_usd, fill_price_usd,
+      fee_usd, origin, created_at
+    ) VALUES (
+      @positionId, @decisionRecordId, @tokenAddress, @side, 1, 'filled',
+      @requestedQuantity, @filledQuantity, @referencePriceUsd, @fillPriceUsd,
+      @feeUsd, @origin, @createdAt
+    )
+  `);
+  const insertCloseOrder = db.prepare(`
+    INSERT INTO paper_orders (
+      position_id, decision_record_id, token_address, side, simulated, status,
+      requested_quantity, filled_quantity, reference_price_usd, fill_price_usd,
+      fee_usd, origin, created_at, idempotency_key, closes_position
+    ) VALUES (
+      @positionId, NULL, @tokenAddress, 'sell', 1, 'filled',
+      @requestedQuantity, @filledQuantity, @referencePriceUsd, @fillPriceUsd,
+      @feeUsd, @origin, @createdAt, @idempotencyKey, @closesPosition
+    )
+    ON CONFLICT(idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
+  `);
+  const selectCloseOrderByKey = db.prepare(`
+    SELECT id, position_id AS positionId, side, status, requested_quantity AS requestedQuantity,
+      filled_quantity AS filledQuantity, origin, created_at AS createdAt,
+      closes_position AS closesPosition,
+      (SELECT reason FROM paper_fills WHERE order_id = paper_orders.id LIMIT 1) AS reason
+    FROM paper_orders WHERE idempotency_key = ?
   `);
 
   function hydrate(row) {
@@ -167,29 +202,57 @@ function createPositionManager({
     return priceSource.validateObservation({ observation, tokenAddress, at });
   }
 
-  function openPosition({ decision, vector = null, candidate = null, at = now(), writeAudit = null } = {}) {
+  function openPosition({ decision, decisionRecordId = null, vector = null, candidate = null, entryObservation = null, at = now(), origin = 'decision_entry', writeAudit = null } = {}) {
     if (!decision || typeof decision !== 'object') {
       throw new Error('A validated decision is required to open a paper position.');
     }
-    const entryPrice = Number(decision.proposedEntry ?? candidate?.market?.priceUsd);
+    const tokenAddress = address(candidate?.token?.address);
+    if (decision.decision !== 'BUY') return { opened: false, reason: 'invalid_paper_entry_decision' };
+    const providerFetchedAt = Date.parse(candidate?.timestamps?.providerFetchedAt ?? '');
+    const observedAt = Date.parse(candidate?.timestamps?.observedAt ?? '');
+    const recomputedFilter = candidate ? evaluateFilters(candidate, candidateFilters) : { passed: false };
+    const freshnessLimit = candidateFilters?.maxFreshnessMs ?? priceSource?.maxAgeMs ?? 120_000;
+    const trustedVector = candidate && typeof candidate === 'object'
+      ? extractFeatures(candidate, { maxFreshnessMs: freshnessLimit, now: at })
+      : null;
+    const candidateEligible = Boolean(tokenAddress && address(candidate?.pair?.address))
+      && (!vector?.tokenAddress || address(vector.tokenAddress) === tokenAddress)
+      && typeof candidate?.provider?.source === 'string' && candidate.provider.source.trim().length > 0
+      && candidate?.filter?.passed === true && recomputedFilter.passed
+      && candidate?.dataQuality?.status === 'good'
+      && candidate?.dataQuality?.completeness === 100
+      && candidate?.provider?.cacheState === 'fresh'
+      && Number.isFinite(providerFetchedAt) && Number.isFinite(observedAt)
+      && providerFetchedAt <= observedAt && observedAt <= at
+      && at - providerFetchedAt <= freshnessLimit
+      && at - observedAt <= freshnessLimit
+      && trustedVector?.missingFeatures.length === 0
+      && trustedVector?.stale === false;
+    if (!candidateEligible) return { opened: false, reason: 'market_candidate_ineligible' };
+    if (hasOpenPosition(tokenAddress)) return { opened: false, reason: 'position_already_open' };
+    if (requireRiskApproval && (!riskGate || typeof riskGate.assess !== 'function')) {
+      return { opened: false, reason: 'risk_gate_unavailable' };
+    }
+    const trustedEntry = validatePriceObservation({ observation: entryObservation, tokenAddress, at });
+    if (!trustedEntry.ok) return { opened: false, reason: trustedEntry.code };
+    if (!Number.isFinite(trustedEntry.priceUsd) || trustedEntry.priceUsd <= 0) {
+      return { opened: false, reason: 'invalid_price' };
+    }
+    const entryPrice = trustedEntry.priceUsd;
     const sizeUsd = Number(decision.proposedPositionSizeUsd ?? defaultPositionSizeUsd);
-    const liquidityUsd = vector?.features?.liquidityUsd ?? candidate?.market?.liquidityUsd ?? null;
-    const tokenAddress = vector?.tokenAddress ?? candidate?.token?.address ?? null;
+    const liquidityUsd = trustedEntry.liquidityUsd ?? trustedVector.features.liquidityUsd ?? null;
 
     // Risk-gate encapsulation: this function cannot open a position without a permitted,
     // executable BUY assessment from a risk engine.
     if (requireRiskApproval) {
-      if (!riskGate || typeof riskGate.assess !== 'function') {
-        return { opened: false, reason: 'risk_gate_unavailable' };
-      }
       const quotedEntry = quoteSlippageBps({
         sizeUsd: Number.isFinite(sizeUsd) ? sizeUsd : null,
         liquidityUsd,
         baseSlippageBps: slippageBps + (Number(liquidityUsd) > 0 ? 0 : unknownDepthFallbackBps)
       });
       const assessment = riskGate.assess({
-        decision,
-        vector,
+        decision: { ...decision, proposedEntry: trustedEntry.priceUsd },
+        vector: { ...trustedVector, trustedEntryPriceUsd: trustedEntry.priceUsd },
         slippageBps: quotedEntry.bps,
         estimatedDebitUsd: Number.isFinite(sizeUsd) ? sizeUsd * (1 + feeBps / 10_000) : null
       });
@@ -217,11 +280,12 @@ function createPositionManager({
     const commit = db.transaction(() => {
       const result = insertPosition.run({
         tokenAddress,
-        pairAddress: vector?.pairAddress ?? candidate?.pair?.address ?? null,
-        symbol: vector?.symbol ?? candidate?.token?.symbol ?? null,
+        pairAddress: trustedVector.pairAddress,
+        symbol: trustedVector.symbol,
         entryPrice: fill.priceUsd,
         currentPrice: fill.priceUsd,
         quantity: fill.quantity,
+        remainingQuantity: fill.quantity,
         sizeUsd: fill.notionalUsd,
         stopPrice: Number.isFinite(Number(decision.proposedStop)) ? Number(decision.proposedStop) : null,
         targetPricesJson: JSON.stringify(targetPrices),
@@ -229,13 +293,28 @@ function createPositionManager({
         unrealizedPnlUsd: round(-fill.feeUsd, 6),
         aiDecisionJson: JSON.stringify(decision),
         riskDecisionJson: null,
-        featuresJson: vector ? JSON.stringify(vector) : null,
+        featuresJson: JSON.stringify(trustedVector),
         openedAt,
         updatedAt: openedAt
       });
 
       const positionId = Number(result.lastInsertRowid);
+      const orderResult = insertOrder.run({
+        positionId,
+        decisionRecordId: Number.isSafeInteger(Number(decisionRecordId)) && Number(decisionRecordId) > 0 ? Number(decisionRecordId) : null,
+        tokenAddress,
+        side: 'buy',
+        requestedQuantity: fill.quantity,
+        filledQuantity: fill.quantity,
+        referencePriceUsd: fill.referencePriceUsd,
+        fillPriceUsd: fill.priceUsd,
+        feeUsd: fill.feeUsd,
+        origin: String(origin).slice(0, 40),
+        createdAt: openedAt
+      });
+      const orderId = Number(orderResult.lastInsertRowid);
       insertFill.run({
+        orderId,
         positionId,
         tokenAddress,
         side: 'buy',
@@ -260,8 +339,8 @@ function createPositionManager({
       });
 
       const position = getPosition(positionId);
-      if (typeof writeAudit === 'function') writeAudit({ position, fill, account: paperAccount });
-      return { opened: true, position, fill };
+      if (typeof writeAudit === 'function') writeAudit({ position, fill, orderId, account: paperAccount });
+      return { opened: true, position, fill, orderId };
     });
 
     try {
@@ -301,7 +380,9 @@ function createPositionManager({
     const commit = db.transaction(() => {
       const positions = [];
       for (const position of targets) {
-        const unrealized = position.quantity * validated.priceUsd - (position.sizeUsd + position.entryFeeUsd);
+        const remaining = position.remainingQuantity ?? position.quantity;
+        const remainingBasis = (position.sizeUsd + position.entryFeeUsd) * (remaining / position.quantity);
+        const unrealized = remaining * validated.priceUsd - remainingBasis;
         const result = update.run({
           id: position.id,
           currentPrice: validated.priceUsd,
@@ -324,10 +405,41 @@ function createPositionManager({
    * The state update is guarded by `status = 'open'`; if the row was already closed the whole
    * transaction aborts, so two competing closes cannot both record a sell fill.
    */
-  function closePosition(positionId, { observation = null, reason = 'manual', at = now(), writeAudit = null } = {}) {
+  function closePosition(positionId, { observation = null, reason = 'manual', quantity = null, idempotencyKey = null, at = now(), origin = 'position_close', writeAudit = null } = {}) {
     const position = getPosition(positionId);
+    if (idempotencyKey !== null
+      && (typeof idempotencyKey !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(idempotencyKey))) {
+      return { closed: false, reason: 'invalid_idempotency_key', position };
+    }
+    const requestKey = idempotencyKey === null || !position ? null : `paper-close:${position.id}:${idempotencyKey}`;
+    const priorOrder = requestKey ? selectCloseOrderByKey.get(requestKey) : null;
+    const requestedQuantity = quantity === null
+      ? (priorOrder ? Number(priorOrder.requestedQuantity) : position?.remainingQuantity)
+      : Number(quantity);
+    if (priorOrder) {
+      const priorIsFinal = Number(priorOrder.closesPosition) === 1;
+      const sameRequestedQuantity = quantity === null
+        ? priorIsFinal
+        : Number(priorOrder.requestedQuantity) === requestedQuantity;
+      if (!sameRequestedQuantity
+        || priorOrder.origin !== String(origin).slice(0, 40)
+        || priorOrder.reason !== String(reason).slice(0, 120)) {
+        return { closed: false, reason: 'idempotency_key_conflict', position };
+      }
+      return {
+        closed: false, partial: !priorIsFinal, reason: 'duplicate_close_request',
+        idempotent: true, orderId: Number(priorOrder.id), position
+      };
+    }
     if (!position) return { closed: false, reason: 'position_not_found', position: null };
     if (position.status !== OPEN_STATUS) return { closed: false, reason: 'position_not_open', position };
+    if (!Number.isFinite(requestedQuantity) || requestedQuantity <= 0 || requestedQuantity > position.remainingQuantity) {
+      return { closed: false, reason: 'invalid_close_quantity', position };
+    }
+    const isRequestedPartial = requestedQuantity < position.remainingQuantity - 1e-12;
+    if (isRequestedPartial && idempotencyKey === null) {
+      return { closed: false, reason: 'idempotency_key_required', position };
+    }
 
     const validated = validatePriceObservation({ observation, tokenAddress: position.tokenAddress, at });
     if (!validated.ok) return { closed: false, reason: validated.code, position };
@@ -344,7 +456,7 @@ function createPositionManager({
     const fill = simulateFill({
       side: 'sell',
       priceUsd: validated.priceUsd,
-      quantity: position.quantity,
+      quantity: requestedQuantity,
       liquidityUsd: exitLiquidityUsd,
       baseSlippageBps: exitBaseSlippageBps,
       feeBps,
@@ -355,30 +467,63 @@ function createPositionManager({
     }
     fill.depth = knownDepth ? 'known' : 'unknown_fallback';
 
-    const entryCostUsd = position.sizeUsd + position.entryFeeUsd;
-    const realizedPnlUsd = round(fill.netProceedsUsd - entryCostUsd, 6);
     const closedAt = new Date(at).toISOString();
+    const isFinalClose = requestedQuantity >= position.remainingQuantity - 1e-12;
+    const proportion = requestedQuantity / position.quantity;
+    const entryCostUsd = (position.sizeUsd + position.entryFeeUsd) * proportion;
+    const realizedDeltaUsd = round(fill.netProceedsUsd - entryCostUsd, 6);
+    const realizedPnlUsd = round((position.realizedPnlUsd ?? 0) + realizedDeltaUsd, 6);
+    const remainingQuantity = isFinalClose ? 0 : position.remainingQuantity - requestedQuantity;
+    const remainingEntryBasisUsd = (position.sizeUsd + position.entryFeeUsd) * (remainingQuantity / position.quantity);
+    const unrealizedPnlUsd = isFinalClose
+      ? 0
+      : round(remainingQuantity * position.currentPrice - remainingEntryBasisUsd, 6);
 
     const commit = db.transaction(() => {
       const updated = db.prepare(`
         UPDATE paper_positions
-        SET status = 'closed', exit_price = @exitPrice, exit_reason = @exitReason,
-          realized_pnl_usd = @realizedPnlUsd, unrealized_pnl_usd = 0, current_price = @exitPrice,
-          closed_at = @closedAt, updated_at = @closedAt
-        WHERE id = @id AND status = 'open'
+        SET status = @status, remaining_quantity = @remainingQuantity,
+          exit_price = CASE WHEN @isFinalClose = 1 THEN @exitPrice ELSE NULL END,
+          exit_reason = CASE WHEN @isFinalClose = 1 THEN @exitReason ELSE NULL END,
+          realized_pnl_usd = @realizedPnlUsd, unrealized_pnl_usd = @unrealizedPnlUsd, current_price = @exitPrice,
+          closed_at = CASE WHEN @isFinalClose = 1 THEN @closedAt ELSE NULL END, updated_at = @closedAt
+        WHERE id = @id AND status = 'open' AND COALESCE(remaining_quantity, quantity) = @previousRemaining
       `).run({
         id: position.id,
+        status: isFinalClose ? CLOSED_STATUS : OPEN_STATUS,
+        remainingQuantity,
         exitPrice: fill.priceUsd,
         exitReason: String(reason).slice(0, 120),
         realizedPnlUsd,
-        closedAt
+        unrealizedPnlUsd,
+        isFinalClose: isFinalClose ? 1 : 0,
+        closedAt,
+        previousRemaining: position.remainingQuantity
       });
 
       if (updated.changes !== 1) {
         throw new PositionConflictError('position_not_open', { positionId: position.id });
       }
 
+      const orderResult = insertCloseOrder.run({
+        positionId: position.id,
+        tokenAddress: position.tokenAddress,
+        requestedQuantity,
+        filledQuantity: fill.quantity,
+        referencePriceUsd: fill.referencePriceUsd,
+        fillPriceUsd: fill.priceUsd,
+        feeUsd: fill.feeUsd,
+        origin: String(origin).slice(0, 40),
+        createdAt: closedAt,
+        idempotencyKey: requestKey,
+        closesPosition: isFinalClose ? 1 : 0
+      });
+      if (orderResult.changes !== 1) {
+        throw new PositionConflictError('duplicate_close_request', { positionId: position.id });
+      }
+      const orderId = Number(orderResult.lastInsertRowid);
       insertFill.run({
+        orderId,
         positionId: position.id,
         tokenAddress: position.tokenAddress,
         side: 'sell',
@@ -403,11 +548,14 @@ function createPositionManager({
         at
       });
 
-      const closedPosition = getPosition(position.id);
+      const updatedPosition = getPosition(position.id);
       if (typeof writeAudit === 'function') {
-        writeAudit({ position: closedPosition, fill, realizedPnlUsd, price: validated });
+        writeAudit({ position: updatedPosition, fill, orderId, realizedPnlUsd: realizedDeltaUsd, price: validated });
       }
-      return { closed: true, position: closedPosition, fill, realizedPnlUsd, price: validated };
+      return {
+        closed: isFinalClose, partial: !isFinalClose, position: updatedPosition, fill, orderId,
+        realizedPnlUsd: realizedDeltaUsd, cumulativeRealizedPnlUsd: updatedPosition.realizedPnlUsd, price: validated
+      };
     });
 
     try {
@@ -421,7 +569,9 @@ function createPositionManager({
   }
 
   function exposureUsd() {
-    const row = db.prepare("SELECT COALESCE(SUM(size_usd), 0) AS exposure FROM paper_positions WHERE status = 'open'").get();
+    const row = db.prepare(`SELECT COALESCE(SUM(
+      size_usd * COALESCE(remaining_quantity, quantity) / quantity
+    ), 0) AS exposure FROM paper_positions WHERE status = 'open'`).get();
     return round(Number(row?.exposure ?? 0), 6);
   }
 
@@ -429,11 +579,21 @@ function createPositionManager({
     const startOfDay = new Date(at);
     startOfDay.setUTCHours(0, 0, 0, 0);
     const row = db.prepare(`
-      SELECT COALESCE(SUM(realized_pnl_usd), 0) AS pnl
-      FROM paper_positions
-      WHERE status = 'closed' AND realized_pnl_usd < 0 AND closed_at >= ?
+      WITH opening AS (
+        SELECT position_id, quantity AS entry_quantity, notional_usd AS entry_notional, fee_usd AS entry_fee
+        FROM paper_fills WHERE side = 'buy' AND simulated = 1
+      ), daily_exits AS (
+        SELECT fill.position_id, fill.quantity, fill.notional_usd, fill.fee_usd,
+          opening.entry_quantity, opening.entry_notional, opening.entry_fee
+        FROM paper_fills AS fill
+        JOIN opening ON opening.position_id = fill.position_id
+        WHERE fill.side = 'sell' AND fill.simulated = 1 AND fill.executed_at >= ?
+      )
+      SELECT COALESCE(SUM(notional_usd - fee_usd
+        - (entry_notional + entry_fee) * quantity / entry_quantity), 0) AS pnl
+      FROM daily_exits
     `).get(startOfDay.toISOString());
-    return round(Math.abs(Number(row?.pnl ?? 0)), 6);
+    return round(Math.abs(Math.min(0, Number(row?.pnl ?? 0))), 6);
   }
 
   function hasOpenPosition(tokenAddress) {
@@ -445,7 +605,7 @@ function createPositionManager({
   function equityUsd() {
     const openPositions = getOpenPositions();
     const markedValue = openPositions.reduce(
-      (total, position) => total + position.quantity * (position.currentPrice ?? position.entryPrice),
+      (total, position) => total + (position.remainingQuantity ?? position.quantity) * (position.currentPrice ?? position.entryPrice),
       0
     );
     return round(paperAccount.availableCashUsd() + markedValue, 6);
@@ -475,6 +635,10 @@ function createPositionManager({
   return {
     openPosition,
     closePosition,
+    findCloseRequest: (positionId, idempotencyKey) => {
+      if (typeof idempotencyKey !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(idempotencyKey)) return null;
+      return selectCloseOrderByKey.get(`paper-close:${Number(positionId)}:${idempotencyKey}`) ?? null;
+    },
     markToMarket,
     getPosition,
     getOpenPositions,

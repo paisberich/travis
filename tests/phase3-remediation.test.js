@@ -77,6 +77,20 @@ function riskGateFor(limits = {}) {
   return createRiskEngine({ systemMode: 'PAPER', limits: { ...DEFAULT_RISK_LIMITS, ...limits } });
 }
 
+function openTestPosition(manager, { candidate = makeCandidate(), decision = decisionFixture(), writeAudit = null } = {}) {
+  const at = Date.now();
+  const observedAt = new Date(at).toISOString();
+  const eligibleCandidate = { ...candidate, timestamps: { ...candidate.timestamps, providerFetchedAt: observedAt, observedAt } };
+  return manager.openPosition({
+    decision,
+    candidate: eligibleCandidate,
+    vector: extractFeatures(eligibleCandidate, { now: at }),
+    entryObservation: { ...observationFor(eligibleCandidate.token.address, eligibleCandidate.market.priceUsd, at), liquidityUsd: eligibleCandidate.market.liquidityUsd },
+    at,
+    ...(writeAudit ? { writeAudit } : {})
+  });
+}
+
 function decisionFixture(overrides = {}) {
   return {
     decision: 'BUY',
@@ -137,7 +151,11 @@ function clockedPipeline({ db, candidates, configOverrides = {}, extra = {} }) {
 }
 
 function observationFor(tokenAddress, priceUsd, at) {
-  return { tokenAddress, priceUsd, observedAt: new Date(at).toISOString(), source: 'remediation_test' };
+  const observedAt = new Date(at).toISOString();
+  return {
+    tokenAddress, priceUsd, observedAt, providerFetchedAt: observedAt,
+    qualityStatus: 'good', cacheState: 'fresh', provenance: 'remediation_test', source: 'remediation_test'
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -146,16 +164,18 @@ function observationFor(tokenAddress, priceUsd, at) {
 
 test('H-1: the close route ignores a client-supplied exit price', async () => {
   await withDatabase(async (db) => {
-    const { pipeline, config } = clockedPipeline({ db, candidates: [makeCandidate()] });
+    const { pipeline, config, now, setCandidates } = clockedPipeline({ db, candidates: [makeCandidate()] });
     const app = createApp({ ...config, db, intelligencePipeline: pipeline, allowUnverifiedOperationalState: true });
 
     const evaluate = await request(app).post('/api/intelligence/evaluate').set(OPERATOR_HEADER, OPERATOR_TOKEN).send({ limit: 1 });
     const positionId = evaluate.body.evaluations[0].execution.position.id;
 
+    setCandidates([]);
     pipeline.priceSource.recordObservation({
       tokenAddress: TOKEN_ADDRESS,
       priceUsd: 2,
-      observedAt: new Date(Date.now() + 500).toISOString(),
+      observedAt: new Date(now()).toISOString(),
+      providerFetchedAt: new Date(now()).toISOString(), qualityStatus: 'good', cacheState: 'fresh', provenance: 'trusted_feed',
       source: 'trusted_feed'
     });
 
@@ -201,27 +221,46 @@ test('H-1: closing without a usable trusted observation fails closed with machin
     // Stale observation only.
     advance(10 * 60_000);
     const stalePipeline = clockedPipeline({ db, candidates: [], configOverrides: { TRYN_PAPER_PRICE_MAX_AGE_MS: '1000' } });
-    stalePipeline.pipeline.priceSource.recordObservation({
+    const staleObservation = {
       tokenAddress: TOKEN_ADDRESS,
       priceUsd: 1.2,
       observedAt: new Date(stalePipeline.at() - 60_000).toISOString(),
-      source: 'stale_feed'
-    });
+      providerFetchedAt: new Date(stalePipeline.at() - 60_000).toISOString(),
+      qualityStatus: 'good', cacheState: 'fresh', provenance: 'stale_feed', source: 'stale_feed'
+    };
+    const rejectedStale = stalePipeline.pipeline.priceSource.recordObservation(staleObservation);
+    assert.deepEqual(rejectedStale, { recorded: false, code: 'stale_observation' });
+    const invalidObservations = [
+      [{ ...observationFor(TOKEN_ADDRESS, 1.2, stalePipeline.at() - 60_000), providerFetchedAt: new Date(stalePipeline.at() - 60_000).toISOString(), qualityStatus: 'good', cacheState: 'fresh', provenance: 'x', source: 'x' }, 'stale_provider_observation'],
+      [{ ...observationFor(TOKEN_ADDRESS, 1.2, stalePipeline.at()), qualityStatus: 'degraded', cacheState: 'fresh', provenance: 'x', source: 'x' }, 'degraded_observation'],
+      [{ ...observationFor(TOKEN_ADDRESS, 1.2, stalePipeline.at()), providerFetchedAt: new Date(stalePipeline.at() + 1).toISOString(), qualityStatus: 'good', cacheState: 'fresh', provenance: 'x', source: 'x' }, 'future_provider_timestamp'],
+      [{ ...observationFor(TOKEN_ADDRESS, 1.2, stalePipeline.at()), providerFetchedAt: new Date(stalePipeline.at() - 60_000).toISOString(), qualityStatus: 'good', cacheState: 'fresh', provenance: 'x', source: 'x' }, 'stale_provider_observation'],
+      [{ ...observationFor(TOKEN_ADDRESS, 1.2, stalePipeline.at()), providerFetchedAt: new Date(stalePipeline.at()).toISOString(), qualityStatus: 'good', cacheState: 'stale', provenance: 'x', source: 'x' }, 'degraded_observation'],
+      [{ tokenAddress: TOKEN_ADDRESS, priceUsd: 1.2, observedAt: new Date(stalePipeline.at()).toISOString(), providerFetchedAt: new Date(stalePipeline.at()).toISOString(), qualityStatus: 'good', cacheState: 'fresh', source: 'x' }, 'unverified_provenance'],
+      [{ ...observationFor(OTHER_TOKEN_ADDRESS, 1.2, stalePipeline.at()), providerFetchedAt: new Date(stalePipeline.at()).toISOString(), qualityStatus: 'good', cacheState: 'fresh', provenance: 'x', source: 'x' }, 'token_mismatch']
+    ];
+    for (const [observation, code] of invalidObservations) {
+      const invalid = stalePipeline.pipeline.priceSource.validateObservation({
+        observation, tokenAddress: TOKEN_ADDRESS, at: stalePipeline.at()
+      });
+      assert.equal(invalid.ok, false, code);
+      assert.equal(invalid.code, code);
+    }
     const stalePrice = stalePipeline.pipeline.priceSource.getTrustedPrice({ tokenAddress: TOKEN_ADDRESS, at: stalePipeline.at() });
     assert.equal(stalePrice.ok, false);
-    assert.equal(stalePrice.code, 'stale_price');
+    assert.equal(stalePrice.code, 'price_unavailable');
 
     // Malformed observation values are rejected, never coerced.
     const malformedPrice = stalePipeline.pipeline.priceSource.getTrustedPrice({ tokenAddress: TOKEN_ADDRESS, at: stalePipeline.at() });
     assert.equal(malformedPrice.ok, false);
     const malformed = stalePipeline.pipeline.priceSource.validateObservation({
-      observation: { tokenAddress: TOKEN_ADDRESS, priceUsd: 'not-a-number', observedAt: new Date().toISOString(), source: 'x' },
+      observation: { tokenAddress: TOKEN_ADDRESS, priceUsd: 'not-a-number', observedAt: new Date().toISOString(), providerFetchedAt: new Date().toISOString(), qualityStatus: 'good', cacheState: 'fresh', provenance: 'x', source: 'x' },
       tokenAddress: TOKEN_ADDRESS,
       at: stalePipeline.at()
     });
     assert.equal(malformed.code, 'invalid_price');
     const badTimestamp = stalePipeline.pipeline.priceSource.validateObservation({
-      observation: { tokenAddress: TOKEN_ADDRESS, priceUsd: 1, observedAt: 'yesterday-ish', source: 'x' },
+      observation: { tokenAddress: TOKEN_ADDRESS, priceUsd: 1, observedAt: 'yesterday-ish', providerFetchedAt: 'yesterday-ish', qualityStatus: 'good', cacheState: 'fresh', provenance: 'x', source: 'x' },
       tokenAddress: TOKEN_ADDRESS,
       at: stalePipeline.at()
     });
@@ -235,7 +274,7 @@ test('H-1: token identity is enforced for every observation', async () => {
   await withDatabase((db) => {
     const priceSource = createPriceSource({ db });
     const at = Date.now();
-    priceSource.recordObservation({ tokenAddress: OTHER_TOKEN_ADDRESS, priceUsd: 1.5, observedAt: new Date(at).toISOString(), source: 'other' });
+    priceSource.recordObservation({ tokenAddress: OTHER_TOKEN_ADDRESS, priceUsd: 1.5, observedAt: new Date(at).toISOString(), providerFetchedAt: new Date(at).toISOString(), qualityStatus: 'good', cacheState: 'fresh', provenance: 'other', source: 'other' });
 
     const mismatch = priceSource.validateObservation({
       observation: observationFor(OTHER_TOKEN_ADDRESS, 1.5, at),
@@ -265,7 +304,7 @@ test('H-1: a future-dated observation beyond the skew allowance is rejected', as
       at
     });
     assert.equal(future.ok, false);
-    assert.equal(future.code, 'future_observation');
+    assert.equal(future.code, 'future_provider_timestamp');
   });
 });
 
@@ -281,7 +320,7 @@ test('H-2: the monitoring cycle marks positions and records due outcome checkpoi
     assert.equal(bought.evaluations[0].execution.executed, true);
 
     advance(2 * 60_000);
-    pipeline.priceSource.recordObservation({ tokenAddress: TOKEN_ADDRESS, priceUsd: 0.9, observedAt: new Date(now()).toISOString(), source: 'feed' });
+    pipeline.priceSource.recordObservation({ tokenAddress: TOKEN_ADDRESS, priceUsd: 0.9, observedAt: new Date(now()).toISOString(), providerFetchedAt: new Date(now()).toISOString(), qualityStatus: 'good', cacheState: 'fresh', provenance: 'feed', source: 'feed' });
 
     const cycle = await pipeline.monitorOpenPositions({ at: now() });
     assert.equal(cycle.status, 'ok');
@@ -311,7 +350,7 @@ test('H-2: stop-loss and take-profit close at trusted prices', async () => {
     const stopBuy = await stopRun.pipeline.evaluateLatestScan({ limit: 1, at: stopRun.now() });
     const stopPositionId = stopBuy.evaluations[0].execution.position.id;
     stopRun.advance(60_000);
-    stopRun.pipeline.priceSource.recordObservation({ tokenAddress: TOKEN_ADDRESS, priceUsd: 0.7, observedAt: new Date(stopRun.now()).toISOString(), source: 'feed' });
+    stopRun.pipeline.priceSource.recordObservation({ tokenAddress: TOKEN_ADDRESS, priceUsd: 0.7, observedAt: new Date(stopRun.now()).toISOString(), providerFetchedAt: new Date(stopRun.now()).toISOString(), qualityStatus: 'good', cacheState: 'fresh', provenance: 'feed', source: 'feed' });
 
     const stopCycle = await stopRun.pipeline.monitorOpenPositions({ at: stopRun.now() });
     assert.equal(stopCycle.cycle[0].action, 'stop_loss');
@@ -334,7 +373,7 @@ test('H-2: take-profit closes at the first configured target', async () => {
     const bought = await run.pipeline.evaluateLatestScan({ limit: 1, at: run.now() });
     const positionId = bought.evaluations[0].execution.position.id;
     run.advance(60_000);
-    run.pipeline.priceSource.recordObservation({ tokenAddress: TOKEN_ADDRESS, priceUsd: 1.6, observedAt: new Date(run.now()).toISOString(), source: 'feed' });
+    run.pipeline.priceSource.recordObservation({ tokenAddress: TOKEN_ADDRESS, priceUsd: 1.6, observedAt: new Date(run.now()).toISOString(), providerFetchedAt: new Date(run.now()).toISOString(), qualityStatus: 'good', cacheState: 'fresh', provenance: 'feed', source: 'feed' });
 
     const cycle = await run.pipeline.monitorOpenPositions({ at: run.now() });
     assert.equal(cycle.cycle[0].action, 'take_profit');
@@ -384,6 +423,7 @@ test('H-2: a later valid observation recovers a data_unavailable checkpoint and 
       tokenAddress: TOKEN_ADDRESS,
       priceUsd: 1.4,
       observedAt: new Date(run.at() - 30_000).toISOString(),
+      providerFetchedAt: new Date(run.at() - 30_000).toISOString(), qualityStatus: 'good', cacheState: 'fresh', provenance: 'late_feed',
       source: 'late_feed'
     });
     await run.pipeline.monitorOpenPositions({ at: run.now() });
@@ -405,7 +445,7 @@ test('H-2: the monitoring cycle is bounded and can be disabled', async () => {
   await withDatabase(async (db) => {
     const run = clockedPipeline({ db, candidates: [makeCandidate()] });
     await run.pipeline.evaluateLatestScan({ limit: 1, at: run.now() });
-    run.pipeline.priceSource.recordObservation({ tokenAddress: TOKEN_ADDRESS, priceUsd: 1.1, observedAt: new Date(run.now()).toISOString(), source: 'feed' });
+    run.pipeline.priceSource.recordObservation({ tokenAddress: TOKEN_ADDRESS, priceUsd: 1.1, observedAt: new Date(run.now()).toISOString(), providerFetchedAt: new Date(run.now()).toISOString(), qualityStatus: 'good', cacheState: 'fresh', provenance: 'feed', source: 'feed' });
 
     const bounded = await run.pipeline.monitorOpenPositions({ limit: 0, at: run.now() });
     assert.equal(bounded.cycle.length, 1, 'a limit below one is clamped to one position per cycle');
@@ -446,7 +486,7 @@ test('H-3: a WAIT does not block a later valid BUY inside the former duplicate w
     assert.equal(waited.evaluations[0].execution.executed, false);
 
     // Same token, same clock, now a valid setup: the earlier WAIT must not consume the window.
-    run.setCandidates([makeCandidate()]);
+    run.setCandidates([makeCandidate({ observedAt: new Date(run.now()).toISOString() })]);
     const bought = await run.pipeline.evaluateLatestScan({ limit: 1, at: run.now() });
     assert.equal(bought.evaluations[0].decision.decision, 'BUY');
     assert.equal(bought.evaluations[0].risk.allowed, true);
@@ -472,7 +512,7 @@ test('H-3: repeated actionable entries and re-entry after a close are still bloc
     assert.equal(second.evaluations[0].risk.allowed, false);
     assert.ok(second.evaluations[0].risk.reasons.some((reason) => reason.code === 'duplicate_signal'));
 
-    run.pipeline.priceSource.recordObservation({ tokenAddress: TOKEN_ADDRESS, priceUsd: 1.4, observedAt: new Date(run.now()).toISOString(), source: 'feed' });
+    run.pipeline.priceSource.recordObservation({ tokenAddress: TOKEN_ADDRESS, priceUsd: 1.4, observedAt: new Date(run.now()).toISOString(), providerFetchedAt: new Date(run.now()).toISOString(), qualityStatus: 'good', cacheState: 'fresh', provenance: 'feed', source: 'feed' });
     const closed = run.pipeline.closeAtTrustedPrice(positionId, { reason: 'test_close' });
     assert.equal(closed.closed, true);
     assert.ok(closed.realizedPnlUsd > 0, 'a profitable close must not start a loss cooldown');
@@ -502,7 +542,7 @@ test('H-4: a failed audit write rolls back the position, its fill and the accoun
     const vector = extractFeatures(makeCandidate());
 
     assert.throws(
-      () => manager.openPosition({ decision: decisionFixture(), vector, writeAudit: () => { throw new Error('audit write failed'); } }),
+      () => openTestPosition(manager, { writeAudit: () => { throw new Error('audit write failed'); } }),
       /audit write failed/
     );
     assert.equal(manager.getOpenPositions().length, 0);
@@ -510,7 +550,7 @@ test('H-4: a failed audit write rolls back the position, its fill and the accoun
     assert.equal(manager.account.availableCashUsd(), 1000);
     assert.equal(manager.exposureUsd(), 0);
 
-    const opened = manager.openPosition({ decision: decisionFixture(), vector });
+    const opened = openTestPosition(manager);
     assert.equal(opened.opened, true);
     const cashAfterOpen = manager.account.availableCashUsd();
 
@@ -533,7 +573,7 @@ test('H-4: duplicate and competing closes cannot create two sell fills', async (
     const priceSource = createPriceSource({ db });
     const managerA = createPositionManager({ db, priceSource, riskGate: riskGateFor() });
     const managerB = createPositionManager({ db, priceSource, riskGate: riskGateFor() });
-    const opened = managerA.openPosition({ decision: decisionFixture(), vector: extractFeatures(makeCandidate()) });
+    const opened = openTestPosition(managerA);
     const observation = observationFor(TOKEN_ADDRESS, 1.5, Date.now());
 
     const first = managerA.closePosition(opened.position.id, { observation, reason: 'first' });
@@ -562,11 +602,12 @@ test('H-4: a rejected fill leaves no partial state', async () => {
       db,
       priceSource,
       maxSlippageBps: 10,
+      candidateFilters: { ...require('../backend/market/filters').DEFAULT_FILTERS, minLiquidityUsd: 0 },
       riskGate: riskGateFor({ maxSlippageBps: 5_000, minLiquidityUsd: 0, maxTradeLossUsd: 1_000 })
     });
     const vector = extractFeatures(makeCandidate({ liquidityUsd: 20 }));
 
-    const opened = manager.openPosition({ decision: decisionFixture({ proposedPositionSizeUsd: 25 }), vector });
+    const opened = openTestPosition(manager, { decision: decisionFixture({ proposedPositionSizeUsd: 25 }), candidate: makeCandidate({ liquidityUsd: 20 }) });
     assert.equal(opened.opened, false);
     assert.equal(opened.reason, 'slippage_exceeds_limit');
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM paper_positions').get().n, 0);
@@ -591,15 +632,15 @@ test('M-5: simulated balance is persisted, debited, credited and never overspent
     assert.equal(initial.simulated, true);
     assert.ok(manager.account.getEntries().some((entry) => entry.entryType === 'initial_balance'));
 
-    const tooBig = manager.openPosition({ decision: decisionFixture({ proposedPositionSizeUsd: 25 }), vector });
+    const tooBig = openTestPosition(manager, { decision: decisionFixture({ proposedPositionSizeUsd: 25 }) });
     assert.equal(tooBig.opened, false);
     assert.equal(tooBig.reason, 'insufficient_paper_balance');
     assert.equal(tooBig.detail.availableUsd, 25);
     assert.equal(manager.getOpenPositions().length, 0);
 
-    const affordable = manager.openPosition({
+    const affordable = openTestPosition(manager, {
       decision: decisionFixture({ proposedPositionSizeUsd: 20 }),
-      vector
+      candidate: makeCandidate()
     });
     assert.equal(affordable.opened, true);
     assert.ok(Math.abs(manager.account.availableCashUsd() - (25 - affordable.fill.totalDebitUsd)) < 1e-9);
@@ -687,13 +728,15 @@ test('M-6: duplicate signals, loss cooldown and kill switch survive a process re
     TRYN_RISK_DUPLICATE_WINDOW_MS: '600000',
     TRYN_RISK_LOSS_COOLDOWN_MS: '600000'
   });
-  const marketIntelligence = { getLatestScan: () => ({ status: 'ok', scannedAt: new Date().toISOString(), candidates: [makeCandidate()] }) };
+  let clock = Date.now();
+  const marketIntelligence = { getLatestScan: () => ({ status: 'ok', scannedAt: new Date(clock).toISOString(), candidates: [makeCandidate({ observedAt: new Date(clock).toISOString() })] }) };
+  const now = () => clock;
 
   let db = await initializeDatabase(dbPath);
   try {
-    const first = createIntelligencePipeline({ config, db, marketIntelligence, allowUnverifiedOperationalState: true });
+    const first = createIntelligencePipeline({ config, db, marketIntelligence, now, allowUnverifiedOperationalState: true });
     const bought = await first.evaluateLatestScan({ limit: 1 });
-    assert.equal(bought.evaluations[0].execution.executed, true);
+    assert.equal(bought.evaluations[0].execution.executed, true, JSON.stringify(bought.evaluations[0]));
     const positionId = bought.evaluations[0].execution.position.id;
     assert.equal(first.setKillSwitch(true, { reason: 'audit_restart_test', actor: 'operator' }).killSwitch, true);
     assert.ok(first.journal.getRecent({ limit: 10, stage: 'system' }).length >= 1);
@@ -701,7 +744,7 @@ test('M-6: duplicate signals, loss cooldown and kill switch survive a process re
     db.close();
     db = await initializeDatabase(dbPath);
 
-    const restarted = createIntelligencePipeline({ config, db, marketIntelligence, allowUnverifiedOperationalState: true });
+    const restarted = createIntelligencePipeline({ config, db, marketIntelligence, now, allowUnverifiedOperationalState: true });
     const state = restarted.risk.getState();
     assert.equal(state.persisted, true);
     assert.equal(state.killSwitch, true, 'the kill switch must survive a restart');
@@ -709,18 +752,20 @@ test('M-6: duplicate signals, loss cooldown and kill switch survive a process re
     assert.equal(state.trackedSignals, 1, 'duplicate signals must survive a restart');
     assert.equal(restarted.positions.getPosition(positionId).status, 'open');
 
-    const blocked = await restarted.evaluateLatestScan({ limit: 1 });
-    assert.equal(blocked.evaluations[0].risk.allowed, false);
-    assert.ok(blocked.evaluations[0].risk.reasons.some((reason) => reason.code === 'kill_switch'));
+    const controlledOther = makeCandidate({ tokenAddress: OTHER_TOKEN_ADDRESS, observedAt: new Date(clock).toISOString() });
+    restarted.priceSource.recordObservation({ tokenAddress: OTHER_TOKEN_ADDRESS, priceUsd: 1, observedAt: new Date(clock).toISOString(), providerFetchedAt: new Date(clock).toISOString(), qualityStatus: 'good', cacheState: 'fresh', provenance: 'restart_kill_switch_fixture', source: 'restart_kill_switch_fixture' });
+    const blocked = await restarted.evaluateCandidate(controlledOther, { at: clock });
+    assert.equal(blocked.risk.allowed, false);
+    assert.ok(blocked.risk.reasons.some((reason) => reason.code === 'kill_switch'), JSON.stringify(blocked.risk.reasons));
 
     restarted.setKillSwitch(false, { reason: 'cleared', actor: 'operator' });
-    const stillDuplicate = await restarted.evaluateLatestScan({ limit: 1 });
-    assert.equal(stillDuplicate.evaluations[0].risk.allowed, false);
-    assert.ok(stillDuplicate.evaluations[0].risk.reasons.some((reason) => reason.code === 'duplicate_signal'));
+    const stillDuplicate = await restarted.evaluateCandidate(makeCandidate({ observedAt: new Date(clock).toISOString() }), { at: clock });
+    assert.equal(stillDuplicate.risk.allowed, false);
+    assert.ok(stillDuplicate.risk.reasons.some((reason) => reason.code === 'duplicate_signal'), JSON.stringify(stillDuplicate.risk.reasons));
 
     // A loss cooldown is persisted too and blocks a fresh token after restart.
-    restarted.priceSource.recordObservation({ tokenAddress: TOKEN_ADDRESS, priceUsd: 0.5, observedAt: new Date().toISOString(), source: 'feed' });
-    const losing = restarted.closeAtTrustedPrice(positionId, { reason: 'stop_loss' });
+    restarted.priceSource.recordObservation({ tokenAddress: TOKEN_ADDRESS, priceUsd: 0.5, observedAt: new Date(clock).toISOString(), providerFetchedAt: new Date(clock).toISOString(), qualityStatus: 'good', cacheState: 'fresh', provenance: 'feed', source: 'feed' });
+    const losing = await restarted.closeAtTrustedPrice(positionId, { reason: 'stop_loss', at: clock });
     assert.ok(losing.realizedPnlUsd < 0);
     assert.ok(restarted.risk.getState().lastLossAt);
 
@@ -729,8 +774,9 @@ test('M-6: duplicate signals, loss cooldown and kill switch survive a process re
     const third = createIntelligencePipeline({
       config,
       db,
+      now,
       allowUnverifiedOperationalState: true,
-      marketIntelligence: { getLatestScan: () => ({ status: 'ok', scannedAt: new Date().toISOString(), candidates: [makeCandidate({ tokenAddress: OTHER_TOKEN_ADDRESS })] }) }
+      marketIntelligence: { getLatestScan: () => ({ status: 'ok', scannedAt: new Date(clock).toISOString(), candidates: [makeCandidate({ tokenAddress: OTHER_TOKEN_ADDRESS, observedAt: new Date(clock).toISOString() })] }) }
     });
     assert.ok(third.risk.getState().lastLossAt, 'the loss cooldown must survive a restart');
     const cooldown = await third.evaluateLatestScan({ limit: 1 });
@@ -948,6 +994,101 @@ test('L-10: the outcomes route works without app.locals.db and never returns an 
     assert.equal((await request(bareApp).post('/api/paper/monitor').send({})).status, 503);
     assert.equal((await request(bareApp).post('/api/paper/positions/1/close').send({})).status, 503);
     assert.equal((await request(bareApp).post('/api/control/kill-switch').send({ engaged: true })).status, 503);
+  });
+});
+
+test('Phase 9: partial close retries are idempotent across HTTP timestamps and reconciliation is read-only', async () => {
+  await withDatabase(async (db) => {
+    const run = clockedPipeline({ db, candidates: [makeCandidate()] });
+    const app = createApp({ ...run.config, db, intelligencePipeline: run.pipeline, allowUnverifiedOperationalState: true });
+    const evaluated = await request(app).post('/api/intelligence/evaluate')
+      .set(OPERATOR_HEADER, OPERATOR_TOKEN).send({ limit: 1 });
+    const positionId = evaluated.body.evaluations[0].execution.position.id;
+    const originalQuantity = run.pipeline.positions.getPosition(positionId).quantity;
+    const halfQuantity = originalQuantity / 2;
+    const responseAt = run.now();
+    run.pipeline.priceSource.recordObservation({
+      tokenAddress: TOKEN_ADDRESS, priceUsd: 1.2,      observedAt: new Date(responseAt).toISOString(), providerFetchedAt: new Date(responseAt).toISOString(),
+      qualityStatus: 'good', cacheState: 'fresh', provenance: 'phase9_partial_http_test',
+      source: 'phase9_partial_http_test', liquidityUsd: 120_000
+
+    });
+
+    const first = await request(app).post(`/api/paper/positions/${positionId}/close`)
+      .set(OPERATOR_HEADER, OPERATOR_TOKEN).set('Idempotency-Key', 'phase9-partial-1')
+      .send({ quantity: halfQuantity, reason: 'phase9_partial' });
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    assert.equal(first.body.partial, true);
+    assert.equal(first.body.closed, false);
+    assert.ok(Math.abs(first.body.position.remainingQuantity - halfQuantity) < 1e-12);
+    const fillsAfterFirst = db.prepare('SELECT COUNT(*) AS n FROM paper_fills WHERE position_id = ?').get(positionId).n;
+    const ledgerAfterFirst = db.prepare('SELECT COUNT(*) AS n FROM paper_account_entries WHERE position_id = ?').get(positionId).n;
+
+    // Server time moves forward; the idempotency identity is the caller key, not a timestamp.
+    run.advance(2_000);
+    const retry = await request(app).post(`/api/paper/positions/${positionId}/close`)
+      .set(OPERATOR_HEADER, OPERATOR_TOKEN).set('Idempotency-Key', 'phase9-partial-1')
+      .send({ quantity: halfQuantity, reason: 'phase9_partial' });
+    assert.equal(retry.status, 200, JSON.stringify(retry.body));
+    assert.equal(retry.body.idempotent, true);
+    assert.equal(retry.body.reason, 'duplicate_close_request');
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM paper_fills WHERE position_id = ?').get(positionId).n, fillsAfterFirst);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM paper_account_entries WHERE position_id = ?').get(positionId).n, ledgerAfterFirst);
+
+    const conflict = await request(app).post(`/api/paper/positions/${positionId}/close`)
+      .set(OPERATOR_HEADER, OPERATOR_TOKEN).set('Idempotency-Key', 'phase9-partial-1')
+      .send({ quantity: halfQuantity / 2, reason: 'phase9_partial' });
+    assert.equal(conflict.status, 409);
+    assert.equal(conflict.body.error, 'idempotency_key_conflict');
+
+    // A distinct, valid second partial exit reduces the remaining position again.
+    run.advance(1_000);
+    const secondPartialAt = run.now();
+    run.pipeline.priceSource.recordObservation({
+      tokenAddress: TOKEN_ADDRESS, priceUsd: 1.35, observedAt: new Date(secondPartialAt).toISOString(),
+      providerFetchedAt: new Date(secondPartialAt).toISOString(), qualityStatus: 'good', cacheState: 'fresh', provenance: 'phase9_second_partial_test',
+      source: 'phase9_second_partial_test', liquidityUsd: 120_000
+    });
+    const secondPartialQuantity = halfQuantity / 2;
+    const secondPartial = await request(app).post(`/api/paper/positions/${positionId}/close`)
+      .set(OPERATOR_HEADER, OPERATOR_TOKEN).set('Idempotency-Key', 'phase9-partial-2')
+      .send({ quantity: secondPartialQuantity, reason: 'phase9_partial_2' });
+    assert.equal(secondPartial.status, 200, JSON.stringify(secondPartial.body));
+    assert.equal(secondPartial.body.partial, true);
+    assert.equal(secondPartial.body.position.status, 'open');
+    assert.ok(Math.abs(secondPartial.body.position.remainingQuantity - (originalQuantity - halfQuantity - secondPartialQuantity)) < 1e-12);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM paper_fills WHERE position_id = ? AND side = 'sell'").get(positionId).n, 2);
+
+    run.advance(1_000);
+    const finalAt = run.now();
+    run.pipeline.priceSource.recordObservation({
+      tokenAddress: TOKEN_ADDRESS, priceUsd: 1.5, observedAt: new Date(finalAt).toISOString(),
+      providerFetchedAt: new Date(finalAt).toISOString(), qualityStatus: 'good', cacheState: 'fresh', provenance: 'phase9_final_http_test',
+      source: 'phase9_final_http_test', liquidityUsd: 120_000
+    });
+    const finalClose = await request(app).post(`/api/paper/positions/${positionId}/close`)
+      .set(OPERATOR_HEADER, OPERATOR_TOKEN).set('Idempotency-Key', 'phase9-final-1')
+      .send({ reason: 'phase9_final' });
+    assert.equal(finalClose.status, 200, JSON.stringify(finalClose.body));
+    assert.equal(finalClose.body.closed, true);
+    assert.equal(finalClose.body.position.status, 'closed');
+    assert.equal(finalClose.body.position.remainingQuantity, 0);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM paper_fills WHERE position_id = ? AND side = 'sell'").get(positionId).n, 3);
+    const before = JSON.stringify({
+      positions: db.prepare('SELECT * FROM paper_positions ORDER BY id').all(),
+      fills: db.prepare('SELECT * FROM paper_fills ORDER BY id').all(),
+      ledger: db.prepare('SELECT * FROM paper_account_entries ORDER BY id').all(),
+      orders: db.prepare('SELECT * FROM paper_orders ORDER BY id').all()
+    });
+    const reconciliation = run.pipeline.reconcileAccounting();
+    assert.equal(reconciliation.readOnly, true);
+    assert.equal(reconciliation.ok, true, JSON.stringify(reconciliation.findings));
+    assert.equal(JSON.stringify({
+      positions: db.prepare('SELECT * FROM paper_positions ORDER BY id').all(),
+      fills: db.prepare('SELECT * FROM paper_fills ORDER BY id').all(),
+      ledger: db.prepare('SELECT * FROM paper_account_entries ORDER BY id').all(),
+      orders: db.prepare('SELECT * FROM paper_orders ORDER BY id').all()
+    }), before, 'reconciliation must not repair or mutate ledger records');
   });
 });
 

@@ -313,7 +313,8 @@ test('R1: an authorized request still performs the documented action', async () 
     pipeline.priceSource.recordObservation({
       tokenAddress: TOKEN_ADDRESS,
       priceUsd: 1.5,
-      observedAt: new Date(Date.now() + 500).toISOString(),
+      observedAt: new Date(Date.now() - 500).toISOString(),
+      providerFetchedAt: new Date(Date.now() - 500).toISOString(), qualityStatus: 'good', cacheState: 'fresh', provenance: 'operator_auth_test',
       source: 'operator_auth_test'
     });
     const close = await request(app)

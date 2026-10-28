@@ -64,6 +64,7 @@ test('malformed trusted-price observation timestamps are rejected without throwi
       tokenAddress: TOKEN,
       priceUsd: 1.25,
       observedAt: new Date(now).toISOString(),
+      providerFetchedAt: new Date(now).toISOString(), qualityStatus: 'good', cacheState: 'fresh', provenance: 'phase6c_validation',
       source: 'phase6c_validation'
     });
     assert.equal(valid.recorded, true);

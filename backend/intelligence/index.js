@@ -10,6 +10,9 @@ const { DEFAULT_RISK_LIMITS, EMPTY_PORTFOLIO, createRiskEngine } = require('../r
 const { createRiskStateStore } = require('../risk/state-store');
 const { createOperationalGate } = require('../system/operational-state');
 const { createPositionManager, DEFAULT_UNKNOWN_DEPTH_FALLBACK_BPS } = require('../paper/positions');
+const { address } = require('../market/normalize');
+const { DEFAULT_FILTERS, evaluateFilters } = require('../market/filters');
+const { reconcilePaperAccounting } = require('../paper/reconciliation');
 const { createPaperAccount } = require('../paper/account');
 const { createTradeJournal, JOURNAL_STAGES } = require('../paper/journal');
 const {
@@ -136,6 +139,7 @@ function createIntelligencePipeline({
   // Risk-gate encapsulation (L-14): the position manager can only open a position through a
   // risk engine, and the engine needs the manager's portfolio, so the manager receives a
   // forwarder that resolves the engine at call time. A missing engine fails the open closed.
+  let risk;
   const riskGate = {
     assess: (input) => risk.assess(input),
     getLimits: () => risk.getLimits(),
@@ -154,10 +158,11 @@ function createIntelligencePipeline({
     riskGate,
     requireRiskApproval: true,
     unknownDepthFallbackBps: config.paper?.unknownDepthFallbackBps ?? DEFAULT_UNKNOWN_DEPTH_FALLBACK_BPS,
-    requireExitLiquidity: Boolean(config.paper?.requireExitLiquidity)
+    requireExitLiquidity: Boolean(config.paper?.requireExitLiquidity),
+    candidateFilters: { ...DEFAULT_FILTERS, ...(config.market?.filters ?? {}) }
   });
 
-  const risk = createRiskEngine({
+  risk = createRiskEngine({
     limits: riskLimits,
     systemMode,
     killSwitch: Boolean(config.risk?.killSwitch),
@@ -228,10 +233,15 @@ function createIntelligencePipeline({
    * recovered by a later valid observation.
    */
   function recordOutcomeCheckpoints({ position, observations = null, at = now() } = {}) {
-    const usable = observations ?? trustedPrices.observationsFor({
+    const supplied = observations ?? trustedPrices.observationsFor({
       tokenAddress: position.tokenAddress,
       since: position.openedAt,
       until: at
+    });
+    const usable = (Array.isArray(supplied) ? supplied : []).filter((observation) => {
+      const observedAt = Date.parse(observation?.observedAt ?? '');
+      if (!Number.isFinite(observedAt) || observedAt > at || at - observedAt > trustedPrices.maxAgeMs) return false;
+      return trustedPrices.validateObservation({ observation, tokenAddress: position.tokenAddress, at }).ok;
     });
     const outcomes = recordOutcomes({
       positionId: position.id,
@@ -281,10 +291,29 @@ function createIntelligencePipeline({
       };
     }
 
+    const filters = { ...DEFAULT_FILTERS, ...(config.market?.filters ?? {}) };
+    const marketFilter = candidate.filter;
+    const recomputedFilter = evaluateFilters(candidate, filters);
+    const marketQuality = candidate.dataQuality?.status;
+    const providerCacheState = candidate.provider?.cacheState;
+    const providerFetchedAt = Date.parse(candidate.timestamps?.providerFetchedAt ?? '');
+    const observedAt = Date.parse(candidate.timestamps?.observedAt ?? '');
+    const candidateIdentityValid = Boolean(address(candidate.token?.address) && address(candidate.pair?.address));
+    const freshnessLimit = config.market?.maxFreshnessMs ?? riskLimits.maxDataAgeMs;
+    const providerTimeValid = Number.isFinite(providerFetchedAt) && Number.isFinite(observedAt)
+      && providerFetchedAt <= observedAt && observedAt <= at
+      && at - providerFetchedAt <= freshnessLimit
+      && at - observedAt <= freshnessLimit;
     const vector = extractFeatures(candidate, {
-      maxFreshnessMs: config.market?.maxFreshnessMs ?? riskLimits.maxDataAgeMs,
+      maxFreshnessMs: freshnessLimit,
       now: at
     });
+    const eligible = candidateIdentityValid
+      && marketFilter?.passed === true && recomputedFilter.passed
+      && candidate.dataQuality?.completeness === 100
+      && vector.missingFeatures.length === 0
+      && marketQuality === 'good' && providerCacheState === 'fresh'
+      && providerTimeValid;
     journal.append({
       stage: 'features',
       tokenAddress: vector.tokenAddress,
@@ -298,6 +327,37 @@ function createIntelligencePipeline({
       },
       at
     });
+
+    if (!eligible || vector.stale) {
+      const reasons = [
+        ...(!candidateIdentityValid ? ['invalid_candidate_identity'] : []),
+        ...(marketFilter?.passed !== true || !recomputedFilter.passed ? ['market_filter_rejected'] : []),
+        ...(marketQuality !== 'good' ? ['market_data_quality_untrusted'] : []),
+        ...(candidate.dataQuality?.completeness !== 100 || vector.missingFeatures.length > 0 ? ['market_data_incomplete'] : []),
+        ...(providerCacheState !== 'fresh' ? ['provider_cache_not_fresh'] : []),
+        ...(!providerTimeValid ? ['provider_timestamp_untrusted'] : []),
+        ...(vector.stale ? ['stale_market_data'] : [])
+      ];
+      const blockedDecision = {
+        decision: 'REJECT', confidence: 0,
+        rationale: 'Candidate failed market eligibility or provenance checks.',
+        timestamp: new Date(at).toISOString()
+      };
+      const decisionRecordId = recordDecision({ vector, decision: blockedDecision, ok: false, fallback: false, errors: reasons, at });
+      const assessment = risk.assess({ decision: null, vector });
+      const riskRecordId = recordRisk({ vector, decision: null, assessment, at });
+      journal.append({
+        stage: 'execution_blocked', tokenAddress: vector.tokenAddress,
+        summary: `Blocked market candidate: ${reasons.join(', ')}.`, payload: { reasons }, at
+      });
+      return {
+        evaluatedAt: new Date(at).toISOString(), tokenAddress: vector.tokenAddress, symbol: vector.symbol,
+        mode: systemMode, liveTradingEnabled: false, eligible: false, rejectionReasons: reasons,
+        decision: { ...blockedDecision, recordId: decisionRecordId },
+        risk: { ...assessment, recordId: riskRecordId },
+        execution: { executed: false, reason: reasons[0] ?? 'market_candidate_ineligible' }
+      };
+    }
 
     const openPosition = positions.hasOpenPosition(vector.tokenAddress)
       ? positions.getOpenPositions().find((entry) => entry.tokenAddress === vector.tokenAddress)
@@ -323,6 +383,27 @@ function createIntelligencePipeline({
       at: decisionAt
     });
 
+    let trustedEntry = null;
+    let riskDecision = decision;
+    if (decision?.decision === 'BUY') {
+      try {
+        trustedEntry = trustedPrices.getTrustedPrice({ tokenAddress: vector.tokenAddress, at });
+        if (trustedEntry?.ok && typeof trustedPrices.validateObservation === 'function') {
+          const verified = trustedPrices.validateObservation({ observation: trustedEntry, tokenAddress: vector.tokenAddress, at });
+          trustedEntry = verified?.ok
+            ? { ...trustedEntry, ...verified }
+            : { ok: false, code: verified?.code ?? 'price_validation_unavailable' };
+        } else if (trustedEntry?.ok) {
+          trustedEntry = { ok: false, code: 'price_validation_unavailable' };
+        } else if (!trustedEntry) {
+          trustedEntry = { ok: false, code: 'price_unavailable' };
+        }
+      } catch {
+        trustedEntry = { ok: false, code: 'price_source_unavailable' };
+      }
+      if (trustedEntry.ok) riskDecision = { ...decision, proposedEntry: trustedEntry.priceUsd };
+    }
+
     const requestedSize = Number(decision?.proposedPositionSizeUsd ?? config.paper?.positionSizeUsd ?? riskLimits.maxPositionSizeUsd);
     const slippage = quoteSlippageBps({
       sizeUsd: Number.isFinite(requestedSize) ? requestedSize : null,
@@ -333,13 +414,17 @@ function createIntelligencePipeline({
       ? requestedSize * (1 + feeBps / 10_000)
       : null;
 
+    const riskVector = trustedEntry?.ok
+      ? { ...vector, trustedEntryPriceUsd: trustedEntry.priceUsd }
+      : vector;
+    const riskDecisionValid = evaluation.ok && (decision?.decision !== 'BUY' || trustedEntry?.ok);
     const assessment = risk.assess({
-      decision: evaluation.ok ? decision : null,
-      vector,
+      decision: riskDecisionValid ? riskDecision : null,
+      vector: riskVector,
       slippageBps: slippage.bps,
       estimatedDebitUsd
     });
-    const riskRecordId = recordRisk({ vector, decision: evaluation.ok ? decision : null, assessment, at });
+    const riskRecordId = recordRisk({ vector: riskVector, decision: riskDecisionValid ? riskDecision : null, assessment, at });
 
     journal.append({
       stage: 'risk_decision',
@@ -365,9 +450,20 @@ function createIntelligencePipeline({
         criticalAnomalies: vector.criticalAnomalies
       },
       decision: { ...decision, fallback: evaluation.fallback, errors: evaluation.errors, recordId: decisionRecordId },
+      eligible: true,
       risk: { ...assessment, recordId: riskRecordId, quotedSlippageBps: slippage.bps },
       execution: { executed: false, reason: 'not_executable' }
     };
+
+    if (decision?.decision === 'BUY' && !trustedEntry?.ok) {
+      result.execution = { executed: false, reason: trustedEntry?.code ?? 'price_unavailable' };
+      journal.append({
+        stage: 'execution_blocked', tokenAddress: vector.tokenAddress,
+        summary: `Blocked BUY: no trusted entry price (${trustedEntry?.code ?? 'price_unavailable'}).`,
+        payload: { code: trustedEntry?.code ?? 'price_unavailable', reason: decision.decision }, at
+      });
+      return result;
+    }
 
     if (!assessment.executable) {
       const blocked = assessment.allowed === false;
@@ -397,17 +493,24 @@ function createIntelligencePipeline({
         return result;
       }
       const opened = positions.openPosition({
-        decision,
-        vector,
+        decision: riskDecision,
+        decisionRecordId,
+        vector: riskVector,
         candidate,
+        entryObservation: trustedEntry,
         at,
-        writeAudit: ({ position, fill }) => {
+        writeAudit: ({ position, fill, orderId }) => {
+          journal.append({
+            stage: 'paper_order', positionId: position.id, tokenAddress: vector.tokenAddress,
+            summary: `Simulated buy order ${orderId} filled (${fill.quantity} at ${fill.priceUsd}).`,
+            payload: { orderId, decisionRecordId, side: 'buy', simulated: true, status: 'filled', fill }, at
+          });
           journal.append({
             stage: 'paper_fill',
             positionId: position.id,
             tokenAddress: vector.tokenAddress,
             summary: `Simulated buy ${fill.quantity} at ${fill.priceUsd} (slippage ${fill.slippageBps} bps, fee ${fill.feeUsd}).`,
-            payload: fill,
+            payload: { ...fill, orderId, decisionRecordId },
             at
           });
           journal.append({
@@ -426,7 +529,7 @@ function createIntelligencePipeline({
         result.execution = { executed: false, reason: opened.reason ?? 'paper_fill_rejected', detail: opened.detail ?? null };
         return result;
       }
-      result.execution = { executed: true, action: 'paper_buy', position: opened.position, fill: opened.fill };
+      result.execution = { executed: true, action: 'paper_buy', position: opened.position, fill: opened.fill, orderId: opened.orderId };
       return result;
     }
 
@@ -534,38 +637,35 @@ function createIntelligencePipeline({
    * The observation must come from the trusted price source; a caller-supplied price is
    * validated for token identity, value, timestamp and freshness before anything is written.
    */
-  function closePaperPosition(positionId, { reason = 'manual', observation = null, at = now() } = {}) {
+  function closePaperPosition(positionId, { reason = 'manual', observation = null, quantity = null, idempotencyKey = null, at = now(), origin = 'position_close' } = {}) {
+    let partialClose = false;
     const closed = positions.closePosition(positionId, {
-      observation,
-      reason,
-      at,
-      writeAudit: ({ position, fill, realizedPnlUsd }) => {
+      observation, reason, quantity, idempotencyKey, at, origin,
+      writeAudit: ({ position, fill, orderId, realizedPnlUsd }) => {
+        partialClose = position.status === 'open';
         journal.append({
-          stage: 'paper_fill',
-          positionId: position.id,
-          tokenAddress: position.tokenAddress,
-          summary: `Simulated sell at ${fill.priceUsd} (slippage ${fill.slippageBps} bps, fee ${fill.feeUsd}).`,
-          payload: fill,
-          at
+          stage: 'paper_order', positionId: position.id, tokenAddress: position.tokenAddress,
+          summary: `Simulated sell order ${orderId} filled (${fill.quantity} at ${fill.priceUsd}).`,
+          payload: { orderId, side: 'sell', simulated: true, status: 'filled', fill }, at
         });
         journal.append({
-          stage: 'position_closed',
-          positionId: position.id,
-          tokenAddress: position.tokenAddress,
+          stage: 'paper_fill', positionId: position.id, tokenAddress: position.tokenAddress,
+          summary: `Simulated sell at ${fill.priceUsd} (slippage ${fill.slippageBps} bps, fee ${fill.feeUsd}).`,
+          payload: { ...fill, orderId }, at
+        });
+        if (!partialClose) journal.append({
+          stage: 'position_closed', positionId: position.id, tokenAddress: position.tokenAddress,
           summary: `Paper position closed (${reason}) with realized P&L ${realizedPnlUsd}.`,
-          payload: { position, realizedPnlUsd },
-          at
+          payload: { position, realizedPnlUsd }, at
         });
       }
     });
 
-    if (!closed.closed) return closed;
-
+    if (!closed.closed && !closed.partial) return closed;
     if (Number.isFinite(closed.realizedPnlUsd) && closed.realizedPnlUsd < 0) {
       risk.registerLoss({ amountUsd: Math.abs(closed.realizedPnlUsd), at });
     }
-
-    const outcomes = recordOutcomeCheckpoints({ position: closed.position, at });
+    const outcomes = closed.closed ? recordOutcomeCheckpoints({ position: closed.position, at }) : [];
     return { ...closed, outcomes };
   }
 
@@ -573,8 +673,12 @@ function createIntelligencePipeline({
    * Resolves a trusted server-side price for a position and closes it at that price.
    * This is the only path used by the HTTP close route; a client cannot supply a price.
    */
-  function closeAtTrustedPrice(positionId, { reason = 'manual_paper_close', at = now() } = {}) {
+  function closeAtTrustedPrice(positionId, { reason = 'manual_paper_close', quantity = null, idempotencyKey = null, at = now() } = {}) {
     const position = positions.getPosition(positionId);
+    if (idempotencyKey !== null) {
+      const prior = positions.findCloseRequest(positionId, idempotencyKey);
+      if (prior) return positions.closePosition(positionId, { reason, quantity, idempotencyKey, at });
+    }
     if (!position) return { closed: false, reason: 'position_not_found', position: null };
     if (position.status !== 'open') return { closed: false, reason: 'position_not_open', position };
 
@@ -591,7 +695,7 @@ function createIntelligencePipeline({
       return { closed: false, reason: trusted.code, position };
     }
 
-    return closePaperPosition(positionId, { reason, observation: trusted, at });
+    return closePaperPosition(positionId, { reason, observation: trusted, quantity, idempotencyKey, at });
   }
 
   /**
@@ -751,6 +855,7 @@ function createIntelligencePipeline({
     getRecentDecisions,
     getRecentRiskDecisions,
     getStatus,
+    reconcileAccounting: () => reconcilePaperAccounting({ db }),
     // Read-only handle only: an exported pipeline cannot open a position without the risk gate
     // because the raw manager (with its `openPosition`) is never handed out (L-14).
     positions: positions.readonly,

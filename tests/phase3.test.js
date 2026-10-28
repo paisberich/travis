@@ -138,6 +138,29 @@ function riskGateFor(limits = {}) {
   return createRiskEngine({ systemMode: 'PAPER', limits: { ...DEFAULT_RISK_LIMITS, ...limits } });
 }
 
+function openTestPosition(manager, { candidate = makeCandidate(), decision = decisionFixture() } = {}) {
+  const at = Date.now();
+  const observedAt = new Date(at).toISOString();
+  const eligibleCandidate = { ...candidate, timestamps: { ...candidate.timestamps, providerFetchedAt: observedAt, observedAt } };
+  return manager.openPosition({
+    decision,
+    candidate: eligibleCandidate,
+    vector: extractFeatures(eligibleCandidate, { now: at }),
+    entryObservation: {
+      tokenAddress: eligibleCandidate.token.address,
+      priceUsd: eligibleCandidate.market.priceUsd,
+      liquidityUsd: eligibleCandidate.market.liquidityUsd,
+      observedAt,
+      providerFetchedAt: observedAt,
+      qualityStatus: 'good',
+      cacheState: 'fresh',
+      provenance: 'phase3_deterministic_fixture',
+      source: 'phase3_deterministic_fixture'
+    },
+    at
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Feature layer
 // ---------------------------------------------------------------------------
@@ -504,14 +527,19 @@ test('paper position manager persists simulated fills, exposure and realized P&L
     const manager = createPositionManager({ db, priceSource, riskGate: riskGateFor() });
     const decision = decisionFixture();
     const vector = extractFeatures(makeCandidate());
+    const observationAt = new Date(Date.now() - 500).toISOString();
     const observation = {
       tokenAddress: TOKEN_ADDRESS,
       priceUsd: 1.5,
-      observedAt: new Date(Date.now() + 500).toISOString(),
+      observedAt: observationAt,
+      providerFetchedAt: observationAt,
+      qualityStatus: 'good',
+      cacheState: 'fresh',
+      provenance: 'test',
       source: 'test'
     };
 
-    const opened = manager.openPosition({ decision, vector });
+    const opened = openTestPosition(manager, { candidate: makeCandidate(), decision });
     assert.equal(opened.opened, true);
     assert.equal(opened.position.status, 'open');
     // Base slippage 150 bps plus pool impact of round(25 / 120000 * 10000) = 2 bps.
@@ -549,8 +577,10 @@ test('paper position manager persists simulated fills, exposure and realized P&L
 
 test('paper position manager fails closed without a trusted price source', async () => {
   await withDatabase((db) => {
+    const priceSource = createPriceSource({ db });
+    const opener = createPositionManager({ db, priceSource, riskGate: riskGateFor() });
     const manager = createPositionManager({ db, riskGate: riskGateFor() });
-    const opened = manager.openPosition({ decision: decisionFixture(), vector: extractFeatures(makeCandidate()) });
+    const opened = openTestPosition(opener);
 
     const closed = manager.closePosition(opened.position.id, {
       observation: { tokenAddress: TOKEN_ADDRESS, priceUsd: 1.5, observedAt: iso(), source: 'test' },
@@ -571,9 +601,9 @@ test('losing paper trades are tracked as daily realized loss', async () => {
   await withDatabase((db) => {
     const priceSource = createPriceSource({ db });
     const manager = createPositionManager({ db, priceSource, riskGate: riskGateFor() });
-    const opened = manager.openPosition({ decision: decisionFixture(), vector: extractFeatures(makeCandidate()) });
+    const opened = openTestPosition(manager);
     const closed = manager.closePosition(opened.position.id, {
-      observation: { tokenAddress: TOKEN_ADDRESS, priceUsd: 0.5, observedAt: iso(), source: 'test' },
+      observation: { tokenAddress: TOKEN_ADDRESS, priceUsd: 0.5, observedAt: iso(), providerFetchedAt: iso(), qualityStatus: 'good', cacheState: 'fresh', provenance: 'test', source: 'test' },
       reason: 'stop_loss'
     });
 
@@ -651,11 +681,13 @@ test('journal is append-only, validated and queryable', async () => {
 test('pipeline runs a complete paper lifecycle and identifies every journal stage', async () => {
   await withDatabase(async (db) => {
     const config = createConfig({ TRYN_SYSTEM_MODE: 'PAPER', TRYN_LOG_LEVEL: 'error' });
+    const scanState = { candidates: [makeCandidate()] };
+    const marketIntelligence = { getLatestScan: () => ({ status: 'ok', scannedAt: new Date().toISOString(), candidates: scanState.candidates }) };
     const pipeline = createIntelligencePipeline({
       config,
       db,
       allowUnverifiedOperationalState: true,
-      marketIntelligence: fakeMarketIntelligence([makeCandidate()])
+      marketIntelligence
     });
 
     const evaluation = await pipeline.evaluateLatestScan({ limit: 1 });
@@ -689,13 +721,16 @@ test('pipeline runs a complete paper lifecycle and identifies every journal stag
     assert.equal(status.provider.name, 'heuristic');
 
     const positionId = first.execution.position.id;
+    scanState.candidates = [];
+    const exitAt = Date.now();
     pipeline.priceSource.recordObservation({
       tokenAddress: TOKEN_ADDRESS,
       priceUsd: 1.5,
-      observedAt: new Date(Date.now() + 500).toISOString(),
+      observedAt: new Date(exitAt - 1_000).toISOString(),
+      providerFetchedAt: new Date(exitAt - 1_000).toISOString(), qualityStatus: 'good', cacheState: 'fresh', provenance: 'test_exit',
       source: 'test_exit'
     });
-    const closed = pipeline.closeAtTrustedPrice(positionId, { reason: 'ai_exit' });
+    const closed = pipeline.closeAtTrustedPrice(positionId, { reason: 'ai_exit', at: exitAt });
     assert.equal(closed.closed, true);
     assert.ok(closed.realizedPnlUsd > 0);
     assert.equal(closed.outcomes.length, 5);
@@ -712,6 +747,7 @@ test('pipeline runs a complete paper lifecycle and identifies every journal stag
     assert.ok(closingStages.has('position_closed'));
 
     // Duplicate prevention: the same refreshed candidate cannot be re-entered inside the window.
+    scanState.candidates = [makeCandidate({ observedAt: new Date(Date.now()).toISOString() })];
     const repeat = await pipeline.evaluateLatestScan({ limit: 1 });
     assert.equal(repeat.evaluations[0].risk.allowed, false);
     assert.ok(repeat.evaluations[0].risk.reasons.some((reason) => reason.code === 'duplicate_signal'));
@@ -784,7 +820,8 @@ test('phase 3 configuration keeps LIVE disabled and rejects unsafe provider sett
 test('paper API exposes simulated data only and enforces bounded, validated requests', async () => {
   await withDatabase(async (db) => {
     const config = createConfig(operatorConfig({ TRYN_SYSTEM_MODE: 'PAPER', TRYN_LOG_LEVEL: 'error' }));
-    const marketIntelligence = fakeMarketIntelligence([makeCandidate()]);
+    const scanState = { candidates: [makeCandidate()] };
+    const marketIntelligence = { getLatestScan: () => ({ status: 'ok', scannedAt: new Date().toISOString(), candidates: scanState.candidates }) };
     const intelligencePipeline = createIntelligencePipeline({ config, db, marketIntelligence, allowUnverifiedOperationalState: true });
     const app = createApp({ ...config, db, marketIntelligence, intelligencePipeline, allowUnverifiedOperationalState: true });
 
@@ -825,10 +862,12 @@ test('paper API exposes simulated data only and enforces bounded, validated requ
     assert.deepEqual(outcomesBefore.body.outcomes, []);
 
     // A supplied price is ignored: the exit price comes from the trusted server-side source.
+    scanState.candidates = [];
     intelligencePipeline.priceSource.recordObservation({
       tokenAddress: TOKEN_ADDRESS,
       priceUsd: 1.5,
-      observedAt: new Date(Date.now() + 500).toISOString(),
+      observedAt: new Date(Date.now() - 500).toISOString(),
+      providerFetchedAt: new Date(Date.now() - 500).toISOString(), qualityStatus: 'good', cacheState: 'fresh', provenance: 'api_test',
       source: 'api_test'
     });
     const closed = await withOperator(request(app).post(`/api/paper/positions/${positionId}/close`))

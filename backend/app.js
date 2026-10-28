@@ -18,7 +18,7 @@ const {
   normalizeOperationalMode,
   createOperationalGate
 } = require('./system/operational-state');
-const { resolveFrontendAsset } = require('./frontend/assets');
+const { resolveFrontendAsset, FRONTEND_ROOT } = require('./frontend/assets');
 const { createWalletReader } = require('./wallet/view');
 const { verifyInitData, MAX_INIT_DATA_LENGTH } = require('./telegram/miniapp-auth');
 const { createMiniAppSessionStore, normalizeOperatorIds } = require('./telegram/miniapp-session');
@@ -507,11 +507,28 @@ function createApp(config = {}) {
       return res.status(400).json({ error: 'invalid_position_id', message: 'A numeric paper position id is required.' });
     }
 
+    const quantity = req.body?.quantity === undefined ? null : Number(req.body.quantity);
+    if (quantity !== null && (!Number.isFinite(quantity) || quantity <= 0)) {
+      return res.status(400).json({ error: 'invalid_close_quantity', message: 'quantity must be a positive finite number.', simulated: true });
+    }
+    const idempotencyKey = req.get('idempotency-key') ?? null;
+    if (idempotencyKey !== null && (typeof idempotencyKey !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(idempotencyKey))) {
+      return res.status(400).json({ error: 'invalid_idempotency_key', message: 'A valid Idempotency-Key header is required.', simulated: true });
+    }
+
     try {
       const result = intelligence.closeAtTrustedPrice(positionId, {
-        reason: typeof req.body?.reason === 'string' && req.body.reason ? req.body.reason : 'manual_paper_close'
+        reason: typeof req.body?.reason === 'string' && req.body.reason ? req.body.reason : 'manual_paper_close',
+        quantity,
+        idempotencyKey
       });
+      if (!result.closed && (result.partial || result.idempotent)) {
+        return res.json({ simulated: true, liveTradingEnabled: false, ...result });
+      }
       if (!result.closed) {
+        if (['idempotency_key_required', 'idempotency_key_conflict', 'invalid_idempotency_key'].includes(result.reason)) {
+          return res.status(409).json({ error: result.reason, message: 'A stable, unique idempotency key is required for partial close retries.', simulated: true });
+        }
         if (result.reason === 'position_not_found') {
           return res.status(404).json({ error: result.reason, message: 'No paper position exists for that id.', simulated: true });
         }
@@ -1071,7 +1088,7 @@ function createApp(config = {}) {
       res.set('X-Content-Type-Options', 'nosniff');
       res.type(asset.contentType);
       if (!asset.cacheable) res.set('Cache-Control', 'no-cache');
-      return res.sendFile(asset.absolute, (error) => (error ? next(error) : undefined));
+      return res.sendFile(asset.file, { root: FRONTEND_ROOT }, (error) => (error ? next(error) : undefined));
     });
   }
 
