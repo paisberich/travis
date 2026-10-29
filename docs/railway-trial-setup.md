@@ -10,7 +10,7 @@ The current code already provides the required service integration:
 - The server binds `0.0.0.0` and uses `TRYN_API_PORT || PORT || 4100`; Railway's injected `PORT` works when `TRYN_API_PORT` is left unset.
 - `DATABASE_URL` is passed to `better-sqlite3`; `backend/db` accepts an absolute path and creates its parent directory. SQLite WAL/SHM files are sidecars beside the database, so they will share `/data` when the database is at `/data/tryn.db`.
 - Startup opens and migrates the database before `app.listen()`. A migration error exits nonzero before the health endpoint can answer.
-- `GET /api/health` returns HTTP 200 JSON with `status: "ok"` and `liveTradingEnabled: false`; it is suitable as Railway's **deployment readiness** check. Railway health checks run during deployment and are not ongoing uptime monitoring.
+- `GET /api/health` is a readiness check, not a liveness check: it returns HTTP 200 only when the initialized SQLite connection responds and persisted operational state is verifiable; otherwise it returns HTTP 503 with sanitized `database` and `operationalState` check labels. A verified OFF state is healthy (safe, idle operation), while a missing/unreadable state is not. `liveTradingEnabled` remains false. Railway health checks run during deployment and are not ongoing uptime monitoring.
 - New DBs seed the operational state as OFF. `LIVE` is rejected during config validation. Telegram polling and autonomous scheduling are separate, explicit opt-ins and both default off.
 - The architecture is single-process/single-replica: SQLite, Telegram long polling, scheduler locks, and request guards are local to the process.
 

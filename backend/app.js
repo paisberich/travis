@@ -294,11 +294,26 @@ function createApp(config = {}) {
   });
 
   app.get('/api/health', (req, res) => {
-    res.json({
-      status: 'ok',
+    const checks = { database: 'unavailable', operationalState: 'unavailable' };
+    try {
+      if (app.locals.db?.prepare('SELECT 1 AS ready').get()?.ready === 1) checks.database = 'ok';
+    } catch {
+      // Readiness must fail closed without exposing database errors or configuration.
+    }
+    try {
+      const state = app.locals.operationalState?.status();
+      if (state?.available === true && state?.verified === true) checks.operationalState = 'ok';
+    } catch {
+      // An unverifiable persisted OFF/ON state is not ready for safe operation.
+    }
+
+    const ready = Object.values(checks).every((check) => check === 'ok');
+    return res.status(ready ? 200 : 503).json({
+      status: ready ? 'ok' : 'unavailable',
       name: 'TRYN',
       timestamp: new Date().toISOString(),
       phase: 3,
+      checks,
       liveTradingEnabled: false
     });
   });
