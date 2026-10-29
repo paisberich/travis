@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>TRYN — TELEGRAM MINI APP</title>
+<!-- Telegram's official Web Apps SDK (documented client script; no npm package, no bundler). -->
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<!-- The established TRAVIS SCOTT design system, unchanged and shared with the dashboard. -->
+<link rel="stylesheet" href="style.css">
+<style>
+  /* Mini App-only presentation. The shared design system above is not modified. */
+  #gate {
+    position: fixed;
+    inset: 0;
+    background: var(--bg);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    padding: 24px;
+    text-align: center;
+    z-index: 20;
+  }
+  #gate[hidden] { display: none; }
+  .gate-title {
+    font-family: var(--font-display);
+    font-weight: 700;
+    font-size: 1.35rem;
+    letter-spacing: 0.02em;
+    margin: 0;
+    color: var(--text);
+  }
+  .gate-note {
+    font-size: 0.72rem;
+    line-height: 1.6;
+    letter-spacing: 0.08em;
+    color: var(--text-dim);
+    margin: 0;
+    max-width: 320px;
+  }
+  .gate-retry {
+    background: transparent;
+    border: 1px solid var(--border-strong);
+    color: var(--text);
+    font-size: 0.62rem;
+    letter-spacing: 0.12em;
+    font-weight: 500;
+    padding: 10px 18px;
+    cursor: pointer;
+  }
+  .live-banner {
+    border: 1px solid var(--border-strong);
+    padding: 10px 12px;
+    margin: 14px 0 0;
+    font-size: 0.62rem;
+    letter-spacing: 0.12em;
+    font-weight: 600;
+    color: var(--text);
+    text-align: center;
+  }
+  .view[hidden] { display: none; }
+  .view-note {
+    font-size: 0.62rem;
+    letter-spacing: 0.08em;
+    line-height: 1.5;
+    color: var(--text-faint);
+    margin: 0 0 4px;
+    word-break: break-word;
+  }
+  .view-note.is-error { color: var(--text-dim); }
+  .mini-row-list { margin: 18px 0 0; }
+  .mini-list { display: flex; flex-direction: column; gap: 16px; margin-top: 18px; padding-bottom: 24px; }
+  .checkpoint-row {
+    display: flex;
+    justify-content: space-between;
+    gap: 10px;
+    border-top: 1px solid var(--line-dim);
+    padding: 6px 12px;
+    font-size: 0.62rem;
+    letter-spacing: 0.06em;
+    color: var(--text-dim);
+  }
+  .settings-group-label {
+    font-size: 0.58rem;
+    letter-spacing: 0.14em;
+    color: var(--text-faint);
+    margin: 22px 0 8px;
+  }
+</style>
+</head>
+<body>
+
+<div class="screen" id="miniapp">
+
+  <header class="header">
+    <h1 class="wordmark">TRYN</h1>
+    <div class="status-row">
+      <span class="status-dot" id="miniappStatusDot"></span>
+      <span class="status-text" id="miniappStatus">MINI APP · READ ONLY</span>
+    </div>
+  </header>
+
+  <p class="live-banner" id="liveBanner">LIVE TRADING DISABLED · PAPER ONLY · READ ONLY</p>
+
+  <!-- HOME -->
+  <section class="section view" id="view-home" aria-label="Home">
+    <p class="section-label">HOME</p>
+    <div class="panel mini-row-list" id="homeStatusList"></div>
+    <p class="view-note" id="homeStatusNote">LOADING SYSTEM STATE…</p>
+    <p class="section-label" style="margin-top: 26px;">LATEST PERSISTED SIGNALS</p>
+    <div class="mini-list" id="homeSignalsList"></div>
+    <div class="empty-state" id="homeSignalsEmpty">
+      <p class="empty-title">NO PERSISTED SIGNALS</p>
+      <p class="empty-copy">The backend has stored no intelligence records to show here.</p>
+    </div>
+    <p class="view-note" id="homeSignalsNote"></p>
+    <button class="trades-refresh" id="homeRefresh" type="button">REFRESH</button>
+  </section>
+
+  <!-- SIGNALS -->
+  <section class="section view" id="view-signals" aria-label="Signals" hidden>
+    <p class="section-label">INTELLIGENCE SIGNALS</p>
+    <p class="view-note" id="signalsNote">LOADING INTELLIGENCE SIGNALS…</p>
+    <div class="mini-list" id="signalsList"></div>
+    <div class="empty-state" id="signalsEmpty">
+      <p class="empty-title">NO INTELLIGENCE RECORDS YET</p>
+      <p class="empty-copy">Nothing is invented here: this list shows only persisted backend records.</p>
+    </div>
+    <button class="trades-refresh" id="signalsRefresh" type="button">REFRESH</button>
+  </section>
+
+  <!-- POSITIONS -->
+  <section class="section view" id="view-positions" aria-label="Positions" hidden>
+    <p class="section-label">PAPER POSITIONS · SIMULATED, NOT REAL MONEY</p>
+    <p class="view-note" id="positionsNote">LOADING PAPER POSITIONS…</p>
+    <div class="mini-list" id="positionsList"></div>
+    <div class="empty-state" id="positionsEmpty">
+      <p class="empty-title">NO PAPER POSITIONS</p>
+      <p class="empty-copy">Simulated positions recorded by the backend appear here. There is no real money in this system.</p>
+    </div>
+    <button class="trades-refresh" id="positionsRefresh" type="button">REFRESH</button>
+  </section>
+
+  <!-- TRADES -->
+  <section class="section view" id="view-trades" aria-label="Trades" hidden>
+    <p class="section-label">PAPER TRADE JOURNAL · SIMULATED, NOT REAL MONEY</p>
+    <p class="view-note" id="tradesNote">LOADING TRADE JOURNAL…</p>
+    <div class="mini-list" id="tradesList"></div>
+    <div class="empty-state" id="tradesEmpty">
+      <p class="empty-title">NO JOURNAL EVENTS YET</p>
+      <p class="empty-copy">Persisted paper-trading journal events appear here. No aggregate P&amp;L is computed in this app.</p>
+    </div>
+    <button class="trades-refresh" id="tradesRefresh" type="button">REFRESH</button>
+  </section>
+
+  <!-- WALLET -->
+  <section class="section view" id="view-wallet" aria-label="Wallet" hidden>
+    <p class="section-label">WALLET · READ ONLY</p>
+    <p class="view-note" id="walletNote">LOADING WALLET INFORMATION…</p>
+    <div class="panel mini-row-list" id="walletRows"></div>
+    <button class="trades-refresh" id="walletRefresh" type="button">REFRESH</button>
+  </section>
+
+  <!-- SETTINGS -->
+  <section class="section view" id="view-settings" aria-label="Settings" hidden>
+    <p class="section-label">SETTINGS · READ ONLY</p>
+    <p class="view-note" id="settingsNote">LOADING VERIFIED CONFIGURATION…</p>
+    <div id="settingsList"></div>
+    <div class="empty-state" id="settingsEmpty">
+      <p class="empty-title">CONFIGURATION UNAVAILABLE</p>
+      <p class="empty-copy">No verified configuration could be read from the backend.</p>
+    </div>
+    <button class="trades-refresh" id="settingsRefresh" type="button">REFRESH</button>
+  </section>
+
+  <div class="bottom-spacer"></div>
+</div>
+
+<nav class="nav" aria-label="Mini App surfaces">
+  <div class="nav-inner">
+    <button class="nav-item is-active" id="nav-home" data-view="home" type="button">HOME</button>
+    <button class="nav-item" id="nav-signals" data-view="signals" type="button">SIGNALS</button>
+    <button class="nav-item" id="nav-positions" data-view="positions" type="button">POSITIONS</button>
+    <button class="nav-item" id="nav-trades" data-view="trades" type="button">TRADES</button>
+    <button class="nav-item" id="nav-wallet" data-view="wallet" type="button">WALLET</button>
+    <button class="nav-item" id="nav-settings" data-view="settings" type="button">SETTINGS</button>
+  </div>
+</nav>
+
+<!-- Entry / session gate. Data is never fetched before the session exchange succeeds. -->
+<div id="gate">
+  <p class="gate-title" id="gateTitle">TRYN MINI APP</p>
+  <p class="gate-note" id="gateNote">CHECKING TELEGRAM…</p>
+  <button class="gate-retry" id="gateRetry" type="button" hidden>RETRY</button>
+</div>
+
+<!-- Deliberately absent: mock-data.js. This app has no mock fallback of any kind. -->
+<script src="app.js"></script>
+<script src="api-client.js"></script>
+<script src="miniapp.js"></script>
+</body>
+</html>

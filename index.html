@@ -20,7 +20,13 @@
       <span class="status-text" id="statusText">OFFLINE</span>
     </div>
     <div class="power-control">
-      <button class="power-btn" id="powerBtn" aria-pressed="false">ON</button>
+      <button class="power-btn" id="powerBtn" aria-pressed="false" aria-busy="false">ON</button>
+      <p class="power-note" id="powerNote" role="status" aria-live="polite">CHECKING SYSTEM STATE…</p>
+      <form class="power-auth" id="powerAuthForm" hidden>
+        <label class="power-auth-label" for="powerAuthToken">OPERATOR KEY</label>
+        <input class="power-auth-input" id="powerAuthToken" name="token" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <button class="power-auth-submit" type="submit">UNLOCK</button>
+      </form>
     </div>
   </header>
 
@@ -53,6 +59,21 @@
     </div>
   </section>
 
+  <section class="signals" aria-label="Intelligence signals">
+    <div class="signals-head">
+      <p class="section-label">INTELLIGENCE SIGNALS</p>
+      <button class="signals-refresh" id="signalsRefresh" type="button" aria-busy="false">REFRESH</button>
+    </div>
+    <p class="signals-source" id="signalsSource">PERSISTED RECORDS · TRYN /api/intelligence/decisions · PAPER ONLY, NOT AN EXECUTION INSTRUCTION</p>
+    <p class="signals-note" id="signalsNote" role="status" aria-live="polite">LOADING INTELLIGENCE SIGNALS…</p>
+    <p class="signals-generation" id="signalsGeneration">CHECKING THE OPERATIONAL STATE…</p>
+    <div class="signals-list" id="signalsList"></div>
+    <div class="signals-empty" id="signalsEmpty" hidden>
+      <p class="signals-empty-title">NO INTELLIGENCE RECORDS</p>
+      <p class="signals-empty-copy">The backend has persisted no decision records yet. Signals appear here once a scan and an evaluation have recorded one.</p>
+    </div>
+  </section>
+
   <div class="bottom-spacer"></div>
 </div>
 
@@ -60,6 +81,7 @@
   <div class="nav-inner">
     <a class="nav-item is-active" href="index.html">HOME</a>
     <a class="nav-item" href="live.html">LIVE</a>
+    <a class="nav-item" href="trades.html">TRADES</a>
     <a class="nav-item" href="positions.html">POSITIONS</a>
     <a class="nav-item" href="wallet.html">WALLET</a>
     <a class="nav-item" href="settings.html">SETTINGS</a>
@@ -68,6 +90,7 @@
 
 <script src="mock-data.js"></script>
 <script src="app.js"></script>
+<script src="api-client.js"></script>
 <script src="home.js"></script>
 </body>
 </html>

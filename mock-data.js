@@ -75,98 +75,28 @@ window.TS_MOCK = {
 
   // ----------------------------------------------------------
   // POSITIONS
+  //
+  // Deliberately absent. The Positions page renders the persisted
+  // paper-trading positions read from the TRYN backend, and no mock
+  // position exists that a failed read could fall back to.
   // ----------------------------------------------------------
-  positions: {
-    list: [
-      {
-        symbol: '$TOKEN',
-        network: 'SOLANA',
-        entry: '$0.00241',
-        current: '$0.00287',
-        size: '$150.00',
-        pnl: '+$28.63',
-        pnlPct: '+19.08%',
-        status: 'MONITORING',
-        negative: false
-      },
-      {
-        symbol: '$TOKEN2',
-        network: 'SOLANA',
-        entry: '$0.0142',
-        current: '$0.0138',
-        size: '$100.00',
-        pnl: '-$2.81',
-        pnlPct: '-2.81%',
-        status: 'MONITORING',
-        negative: true
-      }
-    ],
-    // One intraday price series per position, indexed to match `list`.
-    priceData: [
-      [0.00232, 0.00236, 0.00234, 0.00241, 0.00249, 0.00246, 0.00255, 0.00261, 0.00258, 0.00267, 0.00274, 0.00269, 0.00278, 0.00283, 0.00287],
-      [0.0146, 0.0148, 0.0147, 0.0149, 0.0145, 0.0144, 0.0146, 0.0143, 0.0141, 0.0142, 0.0140, 0.0139, 0.0141, 0.0139, 0.0138]
-    ]
-  },
 
   // ----------------------------------------------------------
   // WALLET
+  //
+  // Deliberately absent. The Wallet page renders the configured public
+  // address and the verified SOL balance read through the TRYN backend,
+  // and no mock address, balance, holding or transaction exists that a
+  // failed RPC read could fall back to.
   // ----------------------------------------------------------
-  wallet: {
-    info: {
-      address: '7xK...9P2',
-      fullAddress: '7xKQpN4dY2Wm8FvR3eLh1jTz6cB9sA5uD0nGxYt9P2',
-      network: 'SOLANA',
-      status: 'CONNECTED'
-    },
-    balance: {
-      total: '$1,024.50',
-      available: '$874.50',
-      inPositions: '$150.00'
-    },
-    performance: [
-      { label: 'TODAY', amount: '+$24.50', pct: '+2.45%' },
-      { label: 'THIS WEEK', amount: '+$86.20', pct: '+8.62%' },
-      { label: 'TOTAL', amount: '+$124.50', pct: '+12.45%' }
-    ],
-    allocation: [
-      { label: 'AVAILABLE', value: '$874.50' },
-      { label: 'ACTIVE POSITIONS', value: '$150.00' },
-      { label: 'RESERVED', value: '$0.00' }
-    ],
-    // 7-day mock equity curve.
-    balanceHistory: [
-      900.00, 912.40, 905.10, 928.30, 941.00, 962.80, 955.40, 978.20, 994.60, 1012.10, 1000.00, 1024.50
-    ]
-  },
 
   // ----------------------------------------------------------
   // SETTINGS
+  //
+  // Deliberately absent. The Settings page renders the backend's
+  // verified configuration (read only in this phase) and the persisted
+  // operational ON/OFF state read through `api-client.js`. No mock
+  // slider, notification toggle or reset button exists that could
+  // present a fake, unsavable setting.
   // ----------------------------------------------------------
-  settings: {
-    system: {
-      status: { label: 'SYSTEM STATUS', value: true, onText: 'ONLINE', offText: 'OFFLINE' },
-      automation: { label: 'AUTOMATION', value: true, onText: 'ENABLED', offText: 'DISABLED' },
-      market: { label: 'MARKET', value: 'MEMECOINS' },
-      mode: { label: 'MODE', value: 'AUTONOMOUS' }
-    },
-    risk: {
-      maxPositionSize: { label: 'MAX POSITION SIZE', value: 150, min: 25, max: 500, step: 25, format: (v) => '$' + v },
-      maxDailyLoss: { label: 'MAX DAILY LOSS', value: 100, min: 25, max: 500, step: 25, format: (v) => '$' + v },
-      maxOpenPositions: { label: 'MAX OPEN POSITIONS', value: 3, min: 1, max: 10, step: 1, format: (v) => String(v) },
-      stopLoss: { label: 'STOP LOSS', value: 10, min: 5, max: 50, step: 5, format: (v) => v + '%' },
-      takeProfit: { label: 'TAKE PROFIT', value: 25, min: 5, max: 100, step: 5, format: (v) => v + '%' }
-    },
-    params: {
-      scanFrequency: { label: 'SCAN FREQUENCY', value: 10, min: 1, max: 60, step: 1, format: (v) => v + 's' },
-      minLiquidity: { label: 'MINIMUM LIQUIDITY', value: 25, min: 5, max: 100, step: 5, format: (v) => '$' + v + 'K' },
-      minVolume: { label: 'MINIMUM VOLUME', value: 10, min: 5, max: 100, step: 5, format: (v) => '$' + v + 'K' },
-      maxTokenAge: { label: 'MAX TOKEN AGE', value: 30, min: 5, max: 120, step: 5, format: (v) => v + 'm' }
-    },
-    notifications: {
-      tradeExecuted: { label: 'TRADE EXECUTED', value: true },
-      positionClosed: { label: 'POSITION CLOSED', value: true },
-      newTokenDetected: { label: 'NEW TOKEN DETECTED', value: true },
-      systemError: { label: 'SYSTEM ERROR', value: true }
-    }
-  }
 };

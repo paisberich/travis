@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>TRAVIS SCOTT — PAPER TRADES</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<div class="screen">
+
+  <header class="header">
+    <h1 class="wordmark">TRAVIS SCOTT</h1>
+    <p class="header-sub">PAPER TRADES</p>
+    <p class="header-count" id="headerCount">—</p>
+  </header>
+
+  <section class="section" aria-label="Paper trade records">
+    <div class="trades-head">
+      <p class="section-label">SIMULATED · NOT REAL MONEY</p>
+      <button class="trades-refresh" id="tradesRefresh" type="button" aria-busy="false">REFRESH</button>
+    </div>
+    <p class="trades-source">SOURCE · TRYN /api/paper/journal · READ ONLY</p>
+    <p class="trades-note" id="tradesNote" role="status" aria-live="polite">LOADING PAPER TRADE RECORDS…</p>
+    <p class="trades-generation" id="tradesGeneration">CHECKING THE OPERATIONAL STATE…</p>
+  </section>
+
+  <div class="trades-list" id="tradesList"></div>
+
+  <div class="empty-state" id="emptyState">
+    <p class="empty-title">NO PAPER TRADE RECORDS</p>
+    <p class="empty-copy">The backend journal has recorded no simulated trade events yet. An event appears here once an evaluation passes the risk gate and the pipeline appends one.</p>
+  </div>
+
+  <div class="bottom-spacer"></div>
+</div>
+
+<nav class="nav" aria-label="Primary">
+  <div class="nav-inner">
+    <a class="nav-item" href="index.html">HOME</a>
+    <a class="nav-item" href="live.html">LIVE</a>
+    <a class="nav-item is-active" href="trades.html">TRADES</a>
+    <a class="nav-item" href="positions.html">POSITIONS</a>
+    <a class="nav-item" href="wallet.html">WALLET</a>
+    <a class="nav-item" href="settings.html">SETTINGS</a>
+  </div>
+</nav>
+
+<script src="mock-data.js"></script>
+<script src="app.js"></script>
+<script src="api-client.js"></script>
+<script src="trades.js"></script>
+</body>
+</html>

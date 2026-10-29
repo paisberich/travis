@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const { initializeDatabase } = require('../backend/db');
 const { createConfig } = require('../backend/config');
 const { createApp } = require('../backend/app');
+const { operatorConfig, withOperator } = require('./helpers/operator');
 const {
   TtlCache,
   HttpJsonClient,
@@ -559,7 +560,7 @@ test('market API exposes scan results and snapshots without enabling LIVE mode',
     snapshotsPersisted: 1
   };
   const config = {
-    ...createConfig({ TRYN_SYSTEM_MODE: 'PAPER' }),
+    ...createConfig(operatorConfig({ TRYN_SYSTEM_MODE: 'PAPER' })),
     marketIntelligence: {
       scan: async () => scanResult,
       getLatestScan: () => scanResult,
@@ -567,9 +568,9 @@ test('market API exposes scan results and snapshots without enabling LIVE mode',
       snapshots: { getRecentForToken: () => [{ candidate }] }
     }
   };
-  const app = createApp(config);
+  const app = createApp({ ...config, allowUnverifiedOperationalState: true });
 
-  const scan = await require('supertest')(app).post('/api/scan');
+  const scan = await withOperator(require('supertest')(app).post('/api/scan'));
   assert.equal(scan.status, 200);
   assert.equal(scan.body.candidates[0].token.address, TOKEN_A);
   const candidates = await require('supertest')(app).get('/api/market/candidates');

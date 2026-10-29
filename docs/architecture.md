@@ -1,4 +1,4 @@
-# TRYN Phase 2 Market-Intelligence Architecture
+# TRYN Architecture (Phases 1–3)
 
 ## Boundaries
 
@@ -78,7 +78,7 @@ Phase 2 adds `market_intelligence_snapshots` without deleting or rewriting Phase
 
 An index supports recent reads by token and pair. A unique `(pair_address, source_fetched_at)` key prevents rescanning the same cached provider observation from creating duplicate history. Retention is controlled by `TRYN_MARKET_SNAPSHOT_RETENTION_DAYS` and cleanup runs on snapshot writes, including empty scans.
 
-## API and Phase 3 interface
+## Phase 2 API and service interface
 
 - `POST /api/scan` manually invokes the scanner.
 - `GET /api/market/candidates` reads the most recent in-memory scan result.
@@ -89,8 +89,187 @@ An index supports recent reads by token and pair. A unique `(pair_address, sourc
 
 The scan route is not authenticated in Phase 2. It is bounded and non-trading, but deployments should keep it behind trusted access until a later phase establishes an authorization boundary.
 
+## Phase 3 decision, risk and paper-trading pipeline
+
+```text
+normalized candidate (Phase 2)
+  -> deterministic feature vector (no invented values)
+  -> AI decision proposal (BUY / WAIT / REJECT / EXIT, schema validated)
+  -> independent risk gate (may reject the proposal)
+  -> simulated paper fill (slippage + fees, no transaction)
+  -> paper position lifecycle
+  -> outcome checkpoints (1 / 5 / 15 / 30 / 60 minutes)
+  -> append-only trade journal
+```
+
+`createIntelligencePipeline({ config, db, marketIntelligence })` in `backend/intelligence` wires the stages together. It is the only Phase 3 entry point; every stage can also be used independently in tests.
+
+### Feature layer
+
+`backend/intelligence/features.js` converts a normalized candidate into an explicit feature vector (liquidity, volumes, transaction activity, buy ratio, price changes, age, market cap and valuation ratio, freshness, completeness, anomaly penalty, market score). Missing provider data stays `null` and is listed in `missingFeatures`; the layer never substitutes defaults for unknown metrics. Freshness is recomputed from the observation timestamp so stale input is visible even when the provider claimed a fresh cache state.
+
+### AI decision boundary
+
+`backend/intelligence/providers.js` defines the model boundary. Two providers ship:
+
+- `createHeuristicProvider` — deterministic, offline and explainable. It derives BUY/WAIT/REJECT/EXIT from observable features and returns the factor values it used. It makes no accuracy or profitability claim.
+- `createHttpDecisionProvider` — provider-agnostic HTTP client with an injectable `fetch`, request timeout, and credentials supplied only through configuration. A missing URL or fetch implementation means the provider is disabled rather than silently substituted.
+
+`createDecisionService` validates every response with `backend/intelligence/decision-schema.js`. A schema violation, timeout, HTTP error, malformed JSON or disabled provider yields a non-executable `WAIT` with `fallback: true` and the error codes recorded; malformed model output can never become an execution instruction. A `BUY` must carry entry, stop, at least one target above entry, and a position size before it is considered valid.
+
+### Risk boundary
+
+`backend/risk/engine.js` is independent of the AI. It evaluates each proposal against configurable limits and fails closed: `OFF` mode, an invalid decision, stale data, unknown freshness, a critical anomaly, insufficient confidence, an oversized position, illiquid markets, exhausted position or exposure budgets, daily or per-trade loss limits, excessive slippage, an active loss cooldown, duplicate signals and the kill switch all produce `allowed: false`. The engine returns the full check list plus machine-readable reasons, and it exposes no path for a model to override a rejection. `WAIT` and `REJECT` are allowed but never executable; `EXIT` reduces exposure and only needs the mode and kill-switch checks.
+
+### Paper execution and positions
+
+`backend/paper/execution.js` models fills deterministically: a configurable base spread plus size-dependent pool impact, capped by the market risk ceiling, plus a fee in basis points. Quoted slippage above `maxSlippageBps` rejects the fill instead of assuming a favourable price. `backend/paper/positions.js` persists positions and fills, marks to market, and records realized and unrealized P&L, exposure and daily realized loss. Every row is marked as simulated; there is no signing, broadcasting or wallet access anywhere on this path.
+
+### Outcomes and journal
+
+`backend/paper/outcomes.js` plans the 1/5/15/30/60-minute checkpoints. A checkpoint that is not yet due is `not_due`; a due checkpoint without an observation inside its window is `data_unavailable` with a null price and return. Nothing is fabricated.
+
+Returns are published under explicit names: `grossReturnPct` (price move from the slippage-inclusive entry fill, fees excluded), `netReturnPct` (the simulated round trip after the exit fee and exit slippage against the fully loaded entry cost) and `returnPct` as an alias of gross. Net is reported as `null` with a `netUnavailableReason` — never as zero — when the quantity, cost basis, exit model or required pool depth is unavailable. Each checkpoint owns the observation window `[dueAt, windowClosesAt]`, where the grace is `min(intervalMinutes, TRYN_PAPER_OUTCOME_MAX_GRACE_MS)`, so a 1-minute checkpoint cannot be satisfied by a price 30 minutes late. `backend/paper/journal.js` is append-only and records features, AI decisions, risk decisions, fills, position lifecycle events and outcomes, validated against a fixed stage list.
+
+### Phase 3 storage
+
+Phase 3 adds `decision_records`, `risk_decisions`, `paper_positions`, `paper_fills`, `paper_position_outcomes` and `trade_journal`. Migrations are additive: no Phase 1 or Phase 2 table is altered or dropped, and `schema_version` advances to `3`.
+
+### Trusted pricing invariant (remediation)
+
+Every exit, mark-to-market value and outcome checkpoint resolves its price through
+`createPriceSource` in `backend/paper/price-source.js`, which merges recorded observations, the
+latest market scan and persisted Phase 2 snapshots, then validates price, token identity,
+timestamp and freshness. `createPositionManager` refuses to close or mark without a validated
+observation (`price_validation_unavailable`), so a caller — including an HTTP route — cannot
+introduce a price. `POST /api/paper/positions/:positionId/close` ignores any client `priceUsd`
+and answers `503 price_unavailable` when nothing usable exists.
+
+### Atomic paper operations (remediation)
+
+Opening a position commits its position row, entry fill, account debit and audit writes in one
+`db.transaction`, and closing commits a `status = 'open'`-guarded update, the exit fill, the
+account credit and the journal entries in another. A changed-row check aborts the close when the
+row is no longer open, so competing closes cannot both record a sell fill.
+
+### Exit pool impact and the risk-gate boundary (hardening)
+
+Exit legs are modelled, not assumed free. `createPositionManager` charges pool impact from the
+depth carried by the trusted observation, and when that depth is unknown it adds
+`TRYN_PAPER_UNKNOWN_DEPTH_FALLBACK_BPS` to the base spread — or rejects the exit with
+`exit_liquidity_unavailable` when `TRYN_PAPER_REQUIRE_EXIT_LIQUIDITY` is set. A quote above the
+risk ceiling rejects the fill and leaves the position open.
+
+The manager can only open a position through a risk gate: without one it returns
+`risk_gate_unavailable`, and when the gate does not return an executable assessment it returns
+`risk_rejected`, before any fill, position row or account debit exists. The pipeline builds the
+gate from the risk engine and the manager's own portfolio, and exports a frozen read-only view
+of positions plus a read-only account facade, so an exported handle exposes neither
+`openPosition`/`closePosition` nor `debit`/`credit`.
+
+`normalizeDecision` requires a policy-valid `timeframeMinutes` (`1, 5, 15, 30, 60, 240, 1440`)
+on every executable decision; a response that omits it, or carries a malformed, zero, negative or
+out-of-policy value, is reported as `missing_timeframe`/`invalid_timeframe` and downgraded to a
+non-executable `WAIT` fallback by `createDecisionService`.
+
+### Monitoring, stops and outcomes (remediation)
+
+`monitorOpenPositions` runs one bounded cycle over at most `TRYN_PAPER_MAX_POSITIONS_PER_CYCLE`
+open positions: it resolves a trusted price, marks the position, records the 1/5/15/30/60-minute
+checkpoints from real observations, and closes on a stop or the configured take-profit target.
+There is no internal timer and no discovery scan is triggered, so a caller decides when work
+happens and how much. A checkpoint without an observation is `data_unavailable` and is upgraded
+by a later valid observation inside its window.
+
+### Simulated account, durable risk state and migrations (remediation)
+
+`backend/paper/account.js` keeps a persisted simulated balance with an append-only ledger; the
+risk gate also checks available cash and an optional reserve, and the position manager rejects an
+overspend even if the gate were bypassed.
+
+Risk state (`backend/risk/state-store.js`) persists duplicate-signal registrations, the loss
+cooldown timestamp and the kill-switch state, and `createRiskEngine` hydrates them on startup;
+if that state cannot be read the engine fails closed with the kill switch engaged. Duplicate
+signals are registered only for an actionable entry that was actually permitted, so a `WAIT` or
+`REJECT` never consumes the window.
+
+`backend/db/index.js` applies ordered migrations recorded in `schema_migrations`, each inside its
+own transaction. A failing migration rolls back, aborts the run and leaves `schema_version`
+untouched, and re-running initialization on an existing database replays only missing ids. A
+migration statement may be a function receiving the connection, which is how the hardening
+migration adds columns idempotently on a database that already carries them (SQLite has no
+`ADD COLUMN IF NOT EXISTS`).
+
+### Phase 3 API
+
+`GET /api/intelligence/status`, `POST /api/intelligence/evaluate`, `GET /api/intelligence/decisions`, `GET /api/paper/positions`, `GET /api/paper/positions/:id/outcomes`, `POST /api/paper/positions/:id/close` and `GET /api/paper/journal`. Evaluation is bounded to 20 candidates per request, closes only simulated positions, and reports `liveTradingEnabled: false` everywhere.
+
+### Operator control boundary (remediation)
+
+Every state-changing route sits behind one operator gate in `backend/app.js`: `POST /api/scan`,
+`POST /api/intelligence/evaluate`, `POST /api/paper/monitor`,
+`POST /api/paper/positions/:positionId/close` and `POST /api/control/kill-switch`. It is
+fail-closed: with no `TRYN_CONTROL_TOKEN` configured the route answers `503 control_disabled`, and
+with one configured a missing or wrong `x-tryn-control-token` header answers `401 unauthorized`
+and is journaled without the presented value. The comparison is constant-time and refuses a
+length mismatch before comparing. The gate runs before body validation and before the evaluate
+rate/concurrency guard, so an anonymous caller cannot probe the accepted limits or consume a
+bounded-resource window. Read-only routes remain public for the frontend, and
+`GET /api/intelligence/status` publishes the header name, the protected route list and
+`failClosed: true` — never the credential. This is a single shared credential by design; Phase 4
+adds per-operator identity and scoping on top of the same gate.
+
+### Persistent operational state and operator sessions (Phase 4, component 1)
+
+`backend/system/operational-state.js` owns the answer to "is TRYN operational?". The value lives in
+`system_metadata` under `operational_state` and each change appends a row to
+`operational_state_events` (previous mode, new mode, actor, source, reason, timestamp) inside one
+transaction; migration `0006-phase4-operational-state` creates the audit table and the session
+table. Migration seeding is idempotent, so a new or unrecorded installation starts `OFF` while an
+operator's recorded value is restored after a restart. The read path fails closed: an unreadable or
+unparseable value, and a value that was never recorded at all, are *unverifiable* — reported as
+`mode: 'UNKNOWN'` with `available: false`, never as a verified `OFF` and never as `ON`.
+
+`createOperationalGate()` resolves the state to exactly one of `on`, `off` or `unavailable`, and
+both the routes and the orchestration path call it, so the two can never disagree. A verified `ON`
+permits new work (the risk gate and the kill switch still decide every action); a verified `OFF`
+refuses with `409 system_off`; anything unverifiable refuses with `503
+operational_state_unavailable`. The gate is enforced at four points, so no orchestration path can
+open new exposure: the operator gate runs first (an unknown state never relaxes authentication),
+then the route gate on `POST /api/scan` and `POST /api/intelligence/evaluate`, then
+`evaluateLatestScan`/`evaluateCandidate` (a direct in-process call is refused before any candidate,
+decision or risk assessment), and finally the entry branch of the pipeline, which refuses the
+simulated buy as a last line of defence. Unverifiable is flatten-only, like `OFF`: monitoring and
+the close route stay available so an open position can still be marked, stopped out or closed at a
+trusted price, and nothing is closed, erased or re-priced by the state change itself.
+
+The state is injected by `startServer()`. A pipeline or app built without it is unmanaged and
+fails closed rather than continuing; the only way to run without a store is the explicit,
+construction-time `allowUnverifiedOperationalState` opt-out that the library/test harnesses use. It
+is not a configuration key, it is never read from the environment and it is ignored in production.
+
+`backend/auth/sessions.js` is the browser path to the same operator authority. `POST
+/api/auth/session` compares the operator credential in constant time and issues a random session
+value in an `HttpOnly`, `SameSite=Strict` cookie (`Secure` when the request is HTTPS), returning a
+CSRF value the browser echoes in `x-tryn-csrf` on state-changing requests. Only SHA-256 digests of
+the session and CSRF values are stored, so a database read cannot replay a session; expired or
+revoked rows are pruned, and failed attempts are throttled per process. The credential itself never
+reaches the browser and there is no fallback credential: while `TRYN_CONTROL_TOKEN` is unset,
+session creation answers `503 control_disabled`. `backend/frontend/assets.js` serves the existing
+TRAVIS SCOTT pages same-origin from an explicit filename allowlist with no directory serving, so the
+session cookie needs no cross-origin policy and `.env`, the SQLite database, the backend sources
+and package files are never reachable over HTTP.
+
+`POST /api/intelligence/evaluate` is guarded in order: the requested `limit` must be an integer
+inside `[1, TRYN_API_EVALUATE_MAX_CANDIDATES]` (`400 invalid_limit`, never clamped); a queue-free
+in-process guard bounds rate and concurrency (`429 rate_limited` / `429 concurrency_limited` with a
+`Retry-After` header); and the pipeline stops after the wall-clock budget
+(`504 evaluate_timeout` with the partial result). The endpoint reads the latest completed scan and
+never triggers a discovery scan. The guard is per process and in memory, so it bounds one instance
+rather than a fleet.
+
 ## Safety and deliberate exclusions
 
-`LIVE` remains rejected by the Phase 1 system-mode validator. Phase 2 does not add wallet handling, signing, broadcasting, Jupiter/Jito execution, positions, paper trading, AI decisions, or trade-risk controls. `PAPER` remains the existing safe configuration label; no paper execution engine is present.
+`LIVE` remains rejected by the system-mode validator, and no phase adds a route, provider or configuration path that can enable it. No phase adds wallet handling, private-key signing, transaction broadcasting, Jupiter/Jito execution, real order placement or live positions. Phase 4 component 1 adds the persisted operational state, the browser session boundary and same-origin asset serving; it adds no scheduler and no Telegram integration, and the operational state is not a path to live execution — turning it ON still leaves the risk engine and the kill switch as the authorities. Per-operator identity, scoping and rotation, Telegram and the orchestrator remain Phase 4 work.
 
-Provider tests use mocked fetch responses. Running the test suite requires no API keys and makes no live market requests.
+Tests use mocked provider responses and injected `fetch` implementations. Running the complete suite requires no API keys, opens no sockets and makes no live market or model requests.

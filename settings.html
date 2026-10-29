@@ -16,34 +16,50 @@
   <header class="header">
     <h1 class="wordmark">TRAVIS SCOTT</h1>
     <p class="header-sub">SETTINGS</p>
+    <p class="header-count" id="headerCount">—</p>
   </header>
 
-  <section class="section" aria-label="System">
-    <p class="section-label">SYSTEM</p>
-    <div class="panel" id="systemPanel"></div>
+  <section class="section" aria-label="Configuration source">
+    <div class="settings-head">
+      <p class="section-label">PAPER · SIMULATED · LIVE TRADING DISABLED</p>
+      <button class="settings-refresh" id="settingsRefresh" type="button" aria-busy="false">REFRESH</button>
+    </div>
+    <p class="settings-source">SOURCE · TRYN /api/system/mode · /api/intelligence/status · /api/version · /api/market/status · READ ONLY</p>
+    <p class="settings-note" id="settingsNote" role="status" aria-live="polite">LOADING SETTINGS…</p>
   </section>
 
-  <section class="section" aria-label="Risk management">
-    <p class="section-label">RISK MANAGEMENT</p>
+  <section class="section" aria-label="Operational state">
+    <p class="section-label">OPERATIONAL STATE</p>
+    <div class="panel settings-power-panel">
+      <button class="power-btn" id="settingsPowerBtn" aria-pressed="false" aria-busy="false">—</button>
+      <p class="power-note" id="settingsPowerNote" role="status" aria-live="polite">CHECKING SYSTEM STATE…</p>
+      <form class="power-auth" id="settingsPowerAuthForm" hidden>
+        <label class="power-auth-label" for="settingsPowerAuthToken">OPERATOR KEY</label>
+        <input class="power-auth-input" id="settingsPowerAuthToken" name="token" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <button class="power-auth-submit" type="submit">UNLOCK</button>
+      </form>
+      <p class="control-copy">This is the same persisted ON/OFF control as the home page. It never enables LIVE trading: LIVE stays rejected by the server's configuration, and the risk gate and kill switch still decide every individual action.</p>
+    </div>
+  </section>
+
+  <section class="section" aria-label="Risk limits">
+    <p class="section-label">RISK LIMITS · CONFIGURED AT STARTUP · READ ONLY</p>
     <div class="panel" id="riskPanel"></div>
   </section>
 
   <section class="section" aria-label="Trading parameters">
-    <p class="section-label">TRADING PARAMETERS</p>
+    <p class="section-label">TRADING PARAMETERS · CONFIGURED AT STARTUP · READ ONLY</p>
     <div class="panel" id="paramsPanel"></div>
   </section>
 
-  <section class="section" aria-label="Notifications">
-    <p class="section-label">NOTIFICATIONS</p>
-    <div class="panel" id="notificationsPanel"></div>
+  <section class="section" aria-label="Providers">
+    <p class="section-label">PROVIDERS</p>
+    <div class="panel" id="providersPanel"></div>
   </section>
 
-  <section class="section" aria-label="System control">
-    <p class="section-label">SYSTEM CONTROL</p>
-    <div class="control-panel">
-      <p class="control-copy">Resets all demo values on this page back to their defaults. This does not affect any real account, wallet or backend.</p>
-      <button class="reset-btn" id="resetBtn">RESET DEMO DATA</button>
-    </div>
+  <section class="section" aria-label="Control surface">
+    <p class="section-label">CONTROL SURFACE</p>
+    <div class="panel" id="controlPanel"></div>
   </section>
 
   <div class="bottom-spacer"></div>
@@ -53,14 +69,15 @@
   <div class="nav-inner">
     <a class="nav-item" href="index.html">HOME</a>
     <a class="nav-item" href="live.html">LIVE</a>
+    <a class="nav-item" href="trades.html">TRADES</a>
     <a class="nav-item" href="positions.html">POSITIONS</a>
     <a class="nav-item" href="wallet.html">WALLET</a>
     <a class="nav-item is-active" href="settings.html">SETTINGS</a>
   </div>
 </nav>
 
-<script src="mock-data.js"></script>
 <script src="app.js"></script>
+<script src="api-client.js"></script>
 <script src="settings.js"></script>
 </body>
 </html>
