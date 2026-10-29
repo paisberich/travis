@@ -84,8 +84,10 @@ test('Railway startup diagnostic can optionally serve and check health on loopba
     for (const stage of [
       'application-construction',
       'loopback-listener-start',
+      'readiness-database-open',
       'loopback-health-request',
       'loopback-listener-close',
+      'readiness-database-close',
       'diagnostic-complete'
     ]) {
       assert.match(result.stdout, new RegExp(`TRYN_DIAG stage=${stage} result=ok`), `missing successful checkpoint: ${stage}`);

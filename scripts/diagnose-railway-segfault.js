@@ -152,6 +152,16 @@ async function runDiagnostic() {
     return;
   }
 
+  const operationalStateModule = require('../backend/system/operational-state');
+  let readinessDb;
+  if (!await runStage('readiness-database-open', () => {
+    readinessDb = new Database(':memory:');
+    readinessDb.pragma('foreign_keys = ON');
+    databaseModule.runMigrations(readinessDb);
+  })) return;
+  const readinessState = operationalStateModule.createOperationalStateStore({ db: readinessDb });
+  app = appModule.createApp({ ...config, db: readinessDb, operationalState: readinessState });
+
   let server;
   if (!await runStage('loopback-listener-start', async () => {
     server = await new Promise((resolve, reject) => {
@@ -162,7 +172,8 @@ async function runDiagnostic() {
 
   const healthOk = await runStage('loopback-health-request', () => requestHealth(server));
   const closeOk = await runStage('loopback-listener-close', () => closeServer(server));
-  if (healthOk && closeOk) mark('diagnostic-complete', 'ok');
+  const databaseCloseOk = await runStage('readiness-database-close', () => readinessDb.close());
+  if (healthOk && closeOk && databaseCloseOk) mark('diagnostic-complete', 'ok');
 }
 
 runDiagnostic().catch(() => {

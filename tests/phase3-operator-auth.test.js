@@ -16,6 +16,7 @@ const { createConfig, validateSystemMode } = require('../backend/config');
 const { initializeDatabase } = require('../backend/db');
 const { createApp, OPERATOR_TOKEN_HEADER, OPERATOR_PROTECTED_ROUTES } = require('../backend/app');
 const { createIntelligencePipeline } = require('../backend/intelligence');
+const { createOperationalStateStore } = require('../backend/system/operational-state');
 const { OPERATOR_TOKEN, operatorConfig } = require('./helpers/operator');
 
 const TOKEN_ADDRESS = 'So11111111111111111111111111111111111111112';
@@ -93,13 +94,15 @@ function harness({ db, operatorToken = OPERATOR_TOKEN, candidates = [makeCandida
     providers: { helius: { enabled: false } },
     snapshots: { getRecentForToken: () => [] }
   };
-  const pipeline = createIntelligencePipeline({ config, db, marketIntelligence, allowUnverifiedOperationalState: true });
+  const operationalState = createOperationalStateStore({ db });
+  operationalState.set('ON', { actor: 'test', source: 'phase3-operator-auth' });
+  const pipeline = createIntelligencePipeline({ config, db, marketIntelligence, operationalState });
   const app = createApp({
     ...config,
     db,
     marketIntelligence,
     intelligencePipeline: pipeline,
-    allowUnverifiedOperationalState: true,
+    operationalState,
     ...(guard ? { evaluateGuard: guard } : {})
   });
   return { app, pipeline, config, marketIntelligence };
@@ -372,6 +375,9 @@ test('R1: read-only routes stay public so the frontend can read state without a 
     ]) {
       const response = await request(app).get(path);
       assert.equal(response.status, 200, `${path} must stay readable`);
+      if (path === '/api/health') {
+        assert.deepEqual(response.body.checks, { database: 'ok', operationalState: 'ok' });
+      }
       assert.equal(response.body.liveTradingEnabled, false, path);
     }
   });
