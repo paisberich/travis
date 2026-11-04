@@ -8,4 +8,11 @@ npm-debug.log*
 logs/
 *.log
 data/*.db
+data/*.db-wal
+data/*.db-shm
+data/*.db-journal
 data/*.sqlite
+data/*.sqlite-wal
+data/*.sqlite-shm
+data/*.sqlite-journal
+data/backups/

@@ -13,13 +13,19 @@ const {
   createIntelligencePipeline,
   createPositionManager,
   createPriceSource,
-  createRiskEngine,
+  createRiskEngine: createPersistedRiskEngine,
   DEFAULT_RISK_LIMITS,
   createPaperAccount,
   extractFeatures,
   evaluatePositionActions,
   EMPTY_PORTFOLIO
 } = require('../backend/intelligence');
+
+const { createVerifiedRiskStore } = require('./helpers/risk');
+
+function createRiskEngine(options = {}) {
+  return createPersistedRiskEngine({ ...options, store: options.store ?? createVerifiedRiskStore(options.killSwitch) });
+}
 
 const TOKEN_ADDRESS = 'So11111111111111111111111111111111111111112';
 const OTHER_TOKEN_ADDRESS = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
@@ -74,7 +80,7 @@ function makeCandidate({
  * risk gate (L-14), so these tests supply one instead of weakening that requirement.
  */
 function riskGateFor(limits = {}) {
-  return createRiskEngine({ systemMode: 'PAPER', limits: { ...DEFAULT_RISK_LIMITS, ...limits } });
+  return createRiskEngine({ systemMode: 'PAPER', killSwitch: false, limits: { ...DEFAULT_RISK_LIMITS, ...limits } });
 }
 
 function decisionFixture(overrides = {}) {
@@ -501,8 +507,14 @@ test('H-4: a failed audit write rolls back the position, its fill and the accoun
     const manager = createPositionManager({ db, priceSource, riskGate: riskGateFor() });
     const vector = extractFeatures(makeCandidate());
 
+    const initialEntryObservation = observationFor(TOKEN_ADDRESS, 1, Date.now());
     assert.throws(
-      () => manager.openPosition({ decision: decisionFixture(), vector, writeAudit: () => { throw new Error('audit write failed'); } }),
+      () => manager.openPosition({
+        decision: decisionFixture(),
+        vector,
+        entryObservation: initialEntryObservation,
+        writeAudit: () => { throw new Error('audit write failed'); }
+      }),
       /audit write failed/
     );
     assert.equal(manager.getOpenPositions().length, 0);
@@ -510,7 +522,11 @@ test('H-4: a failed audit write rolls back the position, its fill and the accoun
     assert.equal(manager.account.availableCashUsd(), 1000);
     assert.equal(manager.exposureUsd(), 0);
 
-    const opened = manager.openPosition({ decision: decisionFixture(), vector });
+    const opened = manager.openPosition({
+      decision: decisionFixture(),
+      vector,
+      entryObservation: observationFor(TOKEN_ADDRESS, 1, Date.now())
+    });
     assert.equal(opened.opened, true);
     const cashAfterOpen = manager.account.availableCashUsd();
 
@@ -533,7 +549,11 @@ test('H-4: duplicate and competing closes cannot create two sell fills', async (
     const priceSource = createPriceSource({ db });
     const managerA = createPositionManager({ db, priceSource, riskGate: riskGateFor() });
     const managerB = createPositionManager({ db, priceSource, riskGate: riskGateFor() });
-    const opened = managerA.openPosition({ decision: decisionFixture(), vector: extractFeatures(makeCandidate()) });
+    const opened = managerA.openPosition({
+      decision: decisionFixture(),
+      vector: extractFeatures(makeCandidate()),
+      entryObservation: observationFor(TOKEN_ADDRESS, 1, Date.now())
+    });
     const observation = observationFor(TOKEN_ADDRESS, 1.5, Date.now());
 
     const first = managerA.closePosition(opened.position.id, { observation, reason: 'first' });
@@ -566,7 +586,11 @@ test('H-4: a rejected fill leaves no partial state', async () => {
     });
     const vector = extractFeatures(makeCandidate({ liquidityUsd: 20 }));
 
-    const opened = manager.openPosition({ decision: decisionFixture({ proposedPositionSizeUsd: 25 }), vector });
+    const opened = manager.openPosition({
+      decision: decisionFixture({ proposedPositionSizeUsd: 25 }),
+      vector,
+      entryObservation: observationFor(TOKEN_ADDRESS, 1, Date.now())
+    });
     assert.equal(opened.opened, false);
     assert.equal(opened.reason, 'slippage_exceeds_limit');
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM paper_positions').get().n, 0);
@@ -591,7 +615,11 @@ test('M-5: simulated balance is persisted, debited, credited and never overspent
     assert.equal(initial.simulated, true);
     assert.ok(manager.account.getEntries().some((entry) => entry.entryType === 'initial_balance'));
 
-    const tooBig = manager.openPosition({ decision: decisionFixture({ proposedPositionSizeUsd: 25 }), vector });
+    const tooBig = manager.openPosition({
+      decision: decisionFixture({ proposedPositionSizeUsd: 25 }),
+      vector,
+      entryObservation: observationFor(TOKEN_ADDRESS, 1, Date.now())
+    });
     assert.equal(tooBig.opened, false);
     assert.equal(tooBig.reason, 'insufficient_paper_balance');
     assert.equal(tooBig.detail.availableUsd, 25);
@@ -599,7 +627,8 @@ test('M-5: simulated balance is persisted, debited, credited and never overspent
 
     const affordable = manager.openPosition({
       decision: decisionFixture({ proposedPositionSizeUsd: 20 }),
-      vector
+      vector,
+      entryObservation: observationFor(TOKEN_ADDRESS, 1, Date.now())
     });
     assert.equal(affordable.opened, true);
     assert.ok(Math.abs(manager.account.availableCashUsd() - (25 - affordable.fill.totalDebitUsd)) < 1e-9);
@@ -620,6 +649,7 @@ test('M-5: simulated balance is persisted, debited, credited and never overspent
 test('M-5: the risk gate blocks an entry the simulated balance cannot fund', () => {
   const engine = createRiskEngine({
     systemMode: 'PAPER',
+    killSwitch: false,
     portfolio: { ...EMPTY_PORTFOLIO, availableCashUsd: () => 10 }
   });
   const assessment = engine.assess({
@@ -633,6 +663,7 @@ test('M-5: the risk gate blocks an entry the simulated balance cannot fund', () 
 
   const funded = createRiskEngine({
     systemMode: 'PAPER',
+    killSwitch: false,
     portfolio: { ...EMPTY_PORTFOLIO, availableCashUsd: () => 1000 }
   });
   assert.equal(funded.assess({

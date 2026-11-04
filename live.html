@@ -12,70 +12,51 @@
 <body>
 
 <div class="screen">
-
   <header class="header">
     <h1 class="wordmark">TRAVIS SCOTT</h1>
     <div class="status-row">
-      <span class="status-dot is-live"></span>
-      <span class="status-text">ONLINE</span>
+      <span class="status-dot" id="backendDot"></span>
+      <span class="status-text" id="backendStatus" role="status" aria-live="polite">CHECKING BACKEND…</span>
     </div>
+    <p class="header-status-text" id="readinessStatus">READINESS UNVERIFIED</p>
   </header>
 
-  <section class="section" aria-label="Live scanner">
-    <p class="section-label">LIVE SCANNER</p>
+  <section class="section" aria-label="Scanner state">
+    <p class="section-label">SCANNER STATE</p>
     <div class="scanner-panel">
       <div class="scanner-top">
-        <span class="scanner-symbol" id="scannerSymbol">$TOKEN</span>
-        <span class="scanner-network" id="scannerNetwork">SOLANA</span>
+        <span class="scanner-symbol" id="scannerStatus">UNVERIFIED</span>
+        <span class="scanner-network" id="scanTimestamp">NO SCAN RECORDED</span>
       </div>
+      <p class="signals-note" id="scannerNote" role="status" aria-live="polite">LOADING SCANNER STATUS…</p>
       <div class="scanner-stats">
-        <div class="scanner-stat">
-          <span class="scanner-stat-value" id="scannerCap">$124K</span>
-          <span class="scanner-stat-label">MARKET CAP</span>
-        </div>
-        <div class="scanner-stat">
-          <span class="scanner-stat-value" id="scannerLiq">$38K</span>
-          <span class="scanner-stat-label">LIQUIDITY</span>
-        </div>
-        <div class="scanner-stat">
-          <span class="scanner-stat-value" id="scannerAge">4m</span>
-          <span class="scanner-stat-label">AGE</span>
-        </div>
+        <div class="scanner-stat"><span class="scanner-stat-value" id="marketProvider">UNVERIFIED</span><span class="scanner-stat-label">MARKET PROVIDER</span></div>
+        <div class="scanner-stat"><span class="scanner-stat-value" id="autonomyStatus">UNVERIFIED</span><span class="scanner-stat-label">AUTONOMY</span></div>
+        <div class="scanner-stat"><span class="scanner-stat-value" id="telegramStatus">UNVERIFIED</span><span class="scanner-stat-label">TELEGRAM</span></div>
       </div>
     </div>
   </section>
 
-  <section class="section" aria-label="Price chart">
+  <section class="section" aria-label="Market history">
     <div class="chart-panel">
-      <div class="chart-head">
-        <span class="chart-price" id="chartPrice">$0.001240</span>
-        <span class="chart-delta" id="chartDelta">+0.00%</span>
-      </div>
-      <div class="chart-svg-wrap">
-        <svg id="priceChart" viewBox="0 0 400 120" preserveAspectRatio="none" role="img" aria-label="Simulated price movement"></svg>
-      </div>
-      <div class="chart-time-labels">
-        <span>-5m</span>
-        <span>-4m</span>
-        <span>-3m</span>
-        <span>-2m</span>
-        <span>-1m</span>
-        <span>NOW</span>
-      </div>
+      <p class="section-label">RECORDED PRICE HISTORY</p>
+      <p class="signals-note" id="historyNote" role="status" aria-live="polite">NO PRICE HISTORY SERIES IS AVAILABLE</p>
     </div>
     <div class="volume-panel">
-      <p class="volume-head">VOLUME</p>
-      <div class="volume-bars" id="volumeBars"></div>
+      <p class="volume-head">RECORDED VOLUME HISTORY</p>
+      <p class="signals-note" id="volumeNote">NO VOLUME HISTORY SERIES IS AVAILABLE</p>
     </div>
   </section>
 
   <section class="section" aria-label="Analysis">
-    <p class="section-label">TRAVIS SCOTT ANALYSIS</p>
+    <p class="section-label">TRAVIS SCOTT ANALYSIS · PERSISTED DECISIONS</p>
+    <p class="signals-note" id="analysisNote" role="status" aria-live="polite">LOADING DECISIONS…</p>
     <div class="analysis-panel" id="analysisPanel"></div>
   </section>
 
-  <section class="section" aria-label="Current activity">
-    <p class="section-label">CURRENT ACTIVITY</p>
+  <section class="section" aria-label="Persisted activity">
+    <p class="section-label">PAPER JOURNAL · PERSISTED ACTIVITY</p>
+    <p class="signals-note" id="activityNote" role="status" aria-live="polite">LOADING PAPER JOURNAL…</p>
     <div class="log-panel" id="logPanel"></div>
   </section>
 
@@ -93,8 +74,8 @@
   </div>
 </nav>
 
-<script src="mock-data.js"></script>
 <script src="app.js"></script>
+<script src="api-client.js"></script>
 <script src="live.js"></script>
 </body>
 </html>

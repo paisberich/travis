@@ -105,13 +105,14 @@ function harness({ db, operatorToken = OPERATOR_TOKEN, candidates = [makeCandida
   return { app, pipeline, config, marketIntelligence };
 }
 
-/** The five state-changing routes, with a body that would otherwise be valid. */
+/** State-changing routes, with a body that would otherwise be valid. */
 const MUTATING_ROUTES = [
   ['/api/scan', {}],
   ['/api/intelligence/evaluate', { limit: 1 }],
   ['/api/paper/monitor', { limit: 1 }],
   ['/api/paper/positions/1/close', {}],
-  ['/api/control/kill-switch', { engaged: true }]
+  ['/api/control/kill-switch', { engaged: true }],
+  ['/api/system/mode', { mode: 'ON' }]
 ];
 
 // ---------------------------------------------------------------------------
@@ -341,7 +342,7 @@ test('R1: the published control surface exposes the header name and never the cr
     assert.equal(intelligence.body.operatorControl.header, 'x-tryn-control-token');
     assert.equal(intelligence.body.operatorControl.failClosed, true);
     assert.deepEqual(intelligence.body.operatorControl.protectedRoutes, OPERATOR_PROTECTED_ROUTES);
-    assert.equal(OPERATOR_PROTECTED_ROUTES.length, 5);
+    assert.equal(OPERATOR_PROTECTED_ROUTES.length, 6);
     assert.ok(OPERATOR_PROTECTED_ROUTES.every((route) => route.startsWith('POST ')));
 
     for (const payload of [status.body, intelligence.body]) {

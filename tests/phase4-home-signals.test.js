@@ -34,6 +34,14 @@ const apiClient = require('../api-client');
 const ROOT = path.join(__dirname, '..');
 const RECORDS_PATH = '/api/intelligence/decisions';
 const HOME_SCRIPTS = ['mock-data.js', 'api-client.js', 'home.js'];
+const PAPER_ACCOUNT_FIXTURES = {
+  '/api/intelligence/status': { liveTradingEnabled: false, paperTradingOnly: true, account: { simulated: true, cashUsd: 1_000, realizedPnlUsd: 0 } },
+  '/api/paper/positions?limit=10': { liveTradingEnabled: false, simulated: true, openPositions: [] },
+  '/api/paper/journal?limit=50': { liveTradingEnabled: false, simulated: true, entries: [] }
+};
+function accountResponse(url) {
+  return PAPER_ACCOUNT_FIXTURES[url] ? jsonResponse(PAPER_ACCOUNT_FIXTURES[url]) : null;
+}
 const ELEMENT_IDS = [
   'powerBtn', 'powerNote', 'powerAuthForm', 'powerAuthToken', 'statusDot', 'statusText',
   'metricBalance', 'metricPnl', 'metricPositions', 'metricWinRate', 'activityMessage', 'activityTimestamp',
@@ -164,11 +172,16 @@ function bootHome({ records = () => jsonResponse({ liveTradingEnabled: false, de
       createElement: (tagName) => createElement(tagName)
     },
     window: {},
+    setTimeout,
+    clearTimeout,
+    AbortController,
     fetch: async (url, init) => {
       const call = { method: (init && init.method) || 'GET', url, init };
       calls.push(call);
       if (String(url).startsWith(RECORDS_PATH)) return records(call);
       if (url === '/api/system/mode') return mode(call);
+      const account = accountResponse(url);
+      if (account) return account;
       throw new Error(`unexpected request: ${call.method} ${url}`);
     }
   };
@@ -429,7 +442,7 @@ test('the page only reads persisted records and never writes backend text as HTM
 
     for (const call of ui.calls) {
       assert.equal(call.method, 'GET', `${call.method} ${call.url} is not a read`);
-      assert.ok(call.url === '/api/system/mode' || call.url.startsWith(RECORDS_PATH), `unexpected read: ${call.url}`);
+      assert.ok(call.url === '/api/system/mode' || call.url.startsWith(RECORDS_PATH) || Object.hasOwn(PAPER_ACCOUNT_FIXTURES, call.url), `unexpected read: ${call.url}`);
     }
     assert.equal(ui.calls.filter((call) => call.url.startsWith(RECORDS_PATH)).length, 2, 'the refresh re-reads the records');
     // `innerHTML` throws in the stub, so reaching this point proves no assignment happened.
@@ -539,7 +552,7 @@ test('the section states whether new signals can be generated, and gated routes 
     assert.equal((await evaluateLatest(app)).status, 200);
     const response = await request(app).get(RECORDS_PATH);
 
-    const online = bootHome({ records: () => jsonResponse(response.body), mode: () => jsonResponse({ mode: 'ON' }) });
+    const online = bootHome({ records: () => jsonResponse(response.body), mode: () => jsonResponse({ mode: 'ON', operational: true, available: true, verified: true, persisted: true, liveTradingEnabled: false, paperTradingOnly: true }) });
     await settle();
     assert.match(online.element('signalsGeneration').textContent, /A NEW RECORD IS PERSISTED/);
     assert.equal(online.rows().length, 1);
@@ -550,7 +563,7 @@ test('the section states whether new signals can be generated, and gated routes 
     const response = await request(app).get(RECORDS_PATH);
     store.set('OFF', { actor: 'test', source: 'test', reason: 'component_2' });
 
-    const offline = bootHome({ records: () => jsonResponse(response.body), mode: () => jsonResponse({ mode: 'OFF' }) });
+    const offline = bootHome({ records: () => jsonResponse(response.body), mode: () => jsonResponse({ mode: 'OFF', operational: false, available: true, verified: true, persisted: true, liveTradingEnabled: false, paperTradingOnly: true }) });
     await settle();
     assert.match(offline.element('signalsGeneration').textContent, /NO NEW SIGNALS ARE BEING GENERATED/);
     assert.equal(offline.rows().length, 1, 'stored history stays readable while OFF');

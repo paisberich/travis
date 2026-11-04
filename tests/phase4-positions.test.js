@@ -222,6 +222,9 @@ function bootPositions({ positions, outcomes = () => jsonResponse({ simulated: t
       createElementNS: (_namespace, tagName) => createElement(tagName)
     },
     window: {},
+    setTimeout,
+    clearTimeout,
+    AbortController,
     TS: { buildLineChart: (svg, series) => { charts.push(series); return { min: Math.min(...series), max: Math.max(...series) }; } },
     fetch: async (url, init) => {
       const call = { method: (init && init.method) || 'GET', url, init };

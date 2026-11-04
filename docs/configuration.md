@@ -26,10 +26,43 @@ TRYN must run on existing user-owned APIs and genuinely free tiers only.
 Every route that changes server state is behind a single operator credential.
 
 - Header: `x-tryn-control-token`.
-- Variable: `TRYN_CONTROL_TOKEN` (server-side only; generate a long random value locally, for
-  example with `openssl rand -hex 32`). This is not a provider credential and costs nothing.
+- Preferred Wispbyte-compatible source: a private credential file outside the repository at
+  `~/.config/tryn/operator-token` (or the absolute path in `TRYN_CONTROL_TOKEN_FILE`). The file
+  contains one URL-safe random token (32–512 characters), must be owned by the backend user, and
+  must have mode `0600`; its parent directory must be owned by that user with mode `0700`.
+- Environment compatibility: a non-empty `TRYN_CONTROL_TOKEN` takes precedence over the file. If
+  neither source yields a valid credential, operator control stays disabled (`503 control_disabled`).
+- Environment file loading: the backend reads the repository-root `.env` explicitly rather than
+  resolving it against the process working directory, so a panel that starts Node elsewhere cannot
+  silently skip it. Real environment values still take precedence. This load is independent of the
+  operator credential file, so a `.env` that parses to nothing cannot disable control without a
+  sanitized startup reason (`missing_file`, `unreadable_file`, …).
+- **Wispbyte file-manager method (only if its permissions support it):** from the `tryn-main`
+  directory, navigate to the backend service user's home directory (one level above the project
+  if `/home/container/tryn-main` is still the configured path). Create `.config/tryn/` there and
+  create `operator-token` containing one high-entropy URL-safe token, with no extra lines. Set the
+  directory mode to `0700`, the file mode to `0600`, and verify both are owned by the same Linux
+  user that runs Node. A token can be generated on a trusted local machine with
+  `openssl rand -hex 32`; paste it only into the private file editor, never into a URL, frontend,
+  repository, or shared/public console output. If the file manager cannot show hidden paths,
+  traverse outside the project, and enforce/verify owner and modes, stop: this method is not safe
+  or available on that server.
+- **Interactive terminal alternative:** from the project directory run
+  `node backend/auth/operator-credential.js bootstrap`; it prompts without echoing input and
+  creates the default private path. For a custom absolute location, set `TRYN_CONTROL_TOKEN_FILE`
+  for that process before running the helper. For rotation use the same command with `rotate` in
+  place of `bootstrap`; it checks the old file then atomically replaces it. The backend must be
+  restarted after either initial provisioning or rotation.
+- **File-manager rotation:** replace the file contents while the backend is running, retain the
+  same owner and `0600` mode, then restart the backend only after the complete replacement is in
+  place. On startup, sessions issued under the former credential are revoked.
+- Wispbyte's public material reviewed does not establish that its File Manager supports those
+  paths/modes or that Console offers an interactive shell. Do not fall back to a committed file
+  or weaken authentication; if neither route is supported, use a Wispbyte-provided secret
+  environment setting if one becomes available. Otherwise protected operations remain disabled.
 - Protected routes: `POST /api/scan`, `POST /api/intelligence/evaluate`, `POST /api/paper/monitor`,
-  `POST /api/paper/positions/:positionId/close`, `POST /api/control/kill-switch`.
+  `POST /api/paper/positions/:positionId/close`, `POST /api/control/kill-switch`, and
+  `POST /api/system/mode`.
 - Read-only routes (`GET /api/health`, `/api/status`, `/api/intelligence/status`,
   `/api/intelligence/decisions`, `/api/paper/positions`, `/api/paper/positions/:id/outcomes`,
   `/api/paper/journal`, `/api/market/*`) stay public so the frontend can read state without a
@@ -39,7 +72,7 @@ Behaviour is fail-closed in both directions:
 
 | Situation | Response |
 |---|---|
-| `TRYN_CONTROL_TOKEN` not configured | `503 control_disabled` on every protected route |
+| Neither a valid `TRYN_CONTROL_TOKEN` nor a valid private credential file is configured | `503 control_disabled` on every protected route |
 | Token configured, header missing or wrong | `401 unauthorized`, journaled without the presented value |
 | Token configured and correct | The route runs exactly as documented |
 
@@ -50,8 +83,9 @@ cancelled by anyone else. `GET /api/intelligence/status` publishes the header na
 route list and `failClosed: true` — never the token.
 
 A single shared token is the boundary, and browser sessions do not replace it: they are a second
-route to the same authority. Per-operator identity and role scoping are still Phase 4 work, so
-treat the token as a high-value secret and rotate it if it is ever exposed.
+route to the same authority. Per-operator identity and role scoping are not implemented. Session
+rows are revoked on backend startup when the configured master-token fingerprint changes; only the
+fingerprint, never the token, is persisted.
 
 ### Browser session
 
@@ -72,8 +106,8 @@ not hold it. Instead the operator types it once and the server issues a session:
   pruned.
 - Failed attempts are throttled: `429 too_many_attempts` with a `Retry-After` hint. The throttle is
   per process and in memory.
-- There is no default password and no fallback credential: a session can only be created from the
-  configured operator token, and no session can exist while that token is unset (`503
+- There is no default password or browser fallback credential: a session can only be created from
+  the configured operator token, and no session can exist while it is unavailable (`503
   control_disabled`). Hiding a control in the UI is never an authorization mechanism.
 
 ## Operational state (Phase 4 component 1)
@@ -81,7 +115,7 @@ not hold it. Instead the operator types it once and the server issues a session:
 The operational state decides whether new work may start. It is persisted in SQLite
 (`system_metadata`, key `operational_state`) by migration `0006-phase4-operational-state`, with an
 append-only audit table `operational_state_events`. A new or unrecorded installation starts **OFF**,
-and the recorded value is restored after a restart. A read that fails or cannot be parsed is
+and a persisted `ON` is reset to a verified `OFF` (audited as `restart_reset`) when the process starts, so a restart never resumes activity automatically. A read that fails or cannot be parsed is
 *unverifiable*: it is reported as `mode: 'UNKNOWN'` with `available: false` and a `stateError`, and
 new work is refused with `503 operational_state_unavailable`. It is never reported as a verified
 `OFF` and never as `ON`.
@@ -117,7 +151,7 @@ means the repository has no code path that talks to that service, so nothing can
 | **Solana RPC** | `backend/market/helius.js` — when no Helius endpoint is configured it falls back to a standard JSON-RPC `getTokenSupply` call. | `SOLANA_RPC_URL` | **FREE**. A public RPC endpoint works without a key at low rate. |
 | **Helius** | Same adapter; enables DAS `getAsset` metadata (`useDAS`), otherwise token-supply enrichment only. Optional: failure degrades to a structured warning. | `HELIUS_API_KEY`, `HELIUS_RPC_URL` (either enables DAS), `HELIUS_RATE_LIMIT_MS` | **Free tier available** (no card required). Exact monthly credits and requests-per-second **UNKNOWN — confirm in the Helius dashboard** before relying on it for volume. |
 | **AI model provider** (Gemini key supplied by the operator) | `backend/intelligence/providers.js`: `createHttpDecisionProvider` (provider `http`) and the default offline `heuristic` provider. | `TRYN_DECISION_PROVIDER`, `TRYN_DECISION_API_URL`, `TRYN_DECISION_API_KEY` (falls back to `GEMINI_API_KEY`), `TRYN_DECISION_MODEL`, `TRYN_DECISION_TIMEOUT_MS`, `TRYN_DECISION_MAX_RATIONALE_LENGTH` | **UNKNOWN**. Google publishes no fixed free-tier RPM/RPD; the quota is per project and visible only in AI Studio. The endpoint contract is provider-agnostic, so Gemini or any compatible endpoint can be used. **Zero-cost default:** leave `TRYN_DECISION_PROVIDER=heuristic` — no credential, no network, no spend. |
-| **Telegram** | **Read-only bot adapter** (`backend/telegram/bot.js`, `backend/telegram/gateway.js`): eight read-only commands over long polling, restricted to the configured operator chat ids. It cannot change state, start work, sign or broadcast, and it is inert unless explicitly enabled. Push notifications are deliberately not implemented (no reliable event bus — follow-up). | `TELEGRAM_BOT_TOKEN` (secret), `TRYN_TELEGRAM_DRIVER`, `TRYN_TELEGRAM_CHAT_IDS` | **FREE** (Bot API has no fee). |
+| **Telegram** | Explicitly opted-in bot (`backend/telegram/bot.js`, `backend/telegram/gateway.js`): eight read-only commands plus allowlisted `/on`, `/off`, `/pause`, `/resume`, and `/stop` operational controls. It cannot sign, broadcast, or directly modify a paper position. Push notifications are not implemented. | `TELEGRAM_BOT_TOKEN` (secret), `TRYN_TELEGRAM_DRIVER`, `TRYN_TELEGRAM_CHAT_IDS` | **FREE** (Bot API has no fee). |
 | **X / Twitter** | **No adapter.** `TWITTER_API_KEY` / `TWITTER_API_SECRET` are placeholders read into config only. | `TWITTER_API_KEY`, `TWITTER_API_SECRET` | **NOT FREE.** X's API requires a paid plan for meaningful read access. Under the zero-cost policy: **do not integrate**; leave the placeholders unset. Zero-cost alternative: none needed — Phase 4 does not require X data. |
 | **Bird** | **No adapter and no environment variable.** | none | **UNKNOWN / ambiguous.** The name maps either to the `bird` npm X/Twitter client (a library, not a service) or to Bird (formerly MessageBird), whose email plan has a free allowance (1,000 emails/month, 50/day, no card) while SMS and WhatsApp are pay-as-you-go. **Do not integrate**; if it is ever needed, confirm the exact product and tier first. |
 | **GNews** | **No adapter and no environment variable.** | none | **Free tier exists** (100 requests/day, 1 request/second, 10 articles per request, 12-hour delay, non-commercial use only). Optional and not required by Phase 4; if used, it must stay inside these limits. |
@@ -249,7 +283,7 @@ The guard is per process and in memory, so it bounds a single instance rather th
 The operational state itself has no variable: it is persisted in the database and changed through
 `POST /api/system/mode`, never through the environment.
 
-### Read-only Telegram bot (Phase 5)
+### Telegram bot (Phase 5)
 
 | Variable | Default | Notes |
 |---|---|---|
@@ -257,12 +291,14 @@ The operational state itself has no variable: it is persisted in the database an
 | `TRYN_TELEGRAM_CHAT_IDS` | *(unset)* | Comma-separated numeric chat ids allowed to use the bot. Required when the driver is `polling`: with no allowlist the bot fails closed with `operator_allowlist_missing` and never starts. Not configured ⇒ no fallback identity of any kind. |
 | `TELEGRAM_BOT_TOKEN` | *(unset)* | Bot API secret supplied by the operator; never printed, never echoed into an error or a reply. |
 
-The bot answers only private chats whose numeric id is on the allowlist, and only through the
-read-only commands `/start`, `/help`, `/status`, `/signals`, `/positions`, `/trades`, `/wallet`,
-`/health`. It is wired to the existing read-only accessors only — it cannot change the operational
-state, the risk gate, the kill switch or any position, and it cannot trigger a scan, an evaluation
-or a journal write. An empty, malformed or unreachable data source is reported as unavailable, and
-an unauthorized or unknown message receives a generic rate-limited refusal with no system data.
+The bot accepts commands only in private chats whose numeric id is on the allowlist. Read-only
+commands `/start`, `/help`, `/status`, `/scheduler`, `/signals`, `/positions`, `/trades`, `/wallet`, and `/health`
+read persisted backend state. `/scheduler` reports whether autonomy is configured/running/paused, recovery and durable job-store status, and recent job outcomes; it does not start or resume work. `/on` and `/off` change the persisted operational state; `/pause` and
+`/resume` control the separate persisted autonomy pause, with resume gated on verified safe state;
+`/stop` engages the durable emergency kill switch and cannot be reversed by `/resume`. Controls are
+audited and cannot sign, broadcast, or directly mutate a paper position. An empty, malformed or
+unreachable data source is reported as unavailable, and an unauthorized or unknown message receives
+a generic rate-limited refusal with no system data. Scheduler runs are recorded in SQLite as running/succeeded/failed/interrupted; a process restart marks prior running work interrupted and never replays it. Push notifications are not implemented.
 
 ### Mini App sessions (Phase 5 component 2)
 

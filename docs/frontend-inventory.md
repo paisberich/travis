@@ -1,6 +1,6 @@
 # Frontend inventory
 
-This repository currently contains a static, mock-driven TRAVIS SCOTT frontend with no backend or live API integration. The UI is intentionally a presentation layer only, and the backend foundation in Phase 1 is designed to sit beside it without changing the existing flow.
+This repository contains the original static TRAVIS SCOTT frontend, preserved in vanilla HTML/CSS/JavaScript. Selected operator and data surfaces now read from the TRYN backend; the live market-watch presentation and home account/activity tiles remain mock-driven. No build system, client-side framework, or frontend dependency was introduced.
 
 ## File-by-file overview
 
@@ -14,7 +14,7 @@ This repository currently contains a static, mock-driven TRAVIS SCOTT frontend w
 - `settings.html` — read-only verified-configuration page: it renders the persisted operational state (the same authenticated ON/OFF write as the home page), the risk limits, trading parameters, provider availability, kill-switch state, operator-control/session surface and application version read from four existing public endpoints (`GET /api/system/mode`, `GET /api/intelligence/status`, `GET /api/version`, `GET /api/market/status`). In this phase no configurable-persistence mechanism exists, so every configuration value is displayed READ ONLY, secrets are shown only as CONFIGURED / NOT CONFIGURED labels, `LIVE TRADING DISABLED` stays explicit, and no fake save control exists.
 - `style.css` — shared visual system for the entire frontend, including layout, typography, grid, buttons, rows, toggles, chart styling, and panels.
 - `app.js` — shared SVG utility layer used by all pages; draws charts, toggles, sliders, and clipboard helpers.
-- `mock-data.js` — single source of mock data for the entire frontend; all values are generated here so backend replacement can happen later without rewriting the UI.  It deliberately contains no `signals`, `positions`, `trades` or `wallet` section:  those surfaces read real backend data and have no mock fallback to render on a failed read. All displayed values come from `mock-data.js` except those surfaces and except the Settings page, which reads only backend-verified configuration.
+- `mock-data.js` — remaining mock data for simulated presentation surfaces. It deliberately contains no `signals`, `positions`, `trades` or `wallet` section: those views read backend data and have no mock fallback on a failed read. Settings reads only backend-verified configuration.
 - `api-client.js` — same-origin TRYN API client used by the home page: the ON/OFF control (session, CSRF), the public system state, and the read-only persisted intelligence records (`GET /api/intelligence/decisions`). It contains no credential and never calls a state-changing or work-starting route.
 - `live.js` — live screen simulation including animated chart updates, volume bars, and activity feed.
 - `positions.js` — renders the persisted paper positions and their recorded price curves read from the backend (`GET /api/paper/positions` plus `GET /api/paper/positions/:id/outcomes`). It is read-only and never opens, closes or marks a position.
@@ -42,12 +42,12 @@ This repository currently contains a static, mock-driven TRAVIS SCOTT frontend w
 
 - The frontend uses a global `window.TS` namespace for shared UI helpers.
 - The frontend relies on `window.TS_MOCK` as the canonical in-memory state source.
-- There is no persisted browser state, no network data layer, and no server-backed session data.
+- Backend-connected control surfaces use the same-origin `api-client.js`; server-side operator sessions carry authenticated writes. Other simulated presentation values remain in the existing mock data.
 
 ### Mock data and API assumptions
 
-- All displayed values are populated from `mock-data.js` except the home power state, the home signals section, the whole positions page and the whole trades page, which are read from the TRYN backend through `api-client.js`.
-- The frontend comments explicitly describe a future migration from mock data to a TRYN API response model.
+- Mock-driven presentation values remain in `mock-data.js`; the home power state/signals, positions, trades, wallet and settings views read their documented backend endpoints.
+- Backend reads are same-origin and use the endpoint contracts documented per view; unbacked presentation remains simulated rather than fabricated as API data.
 - The only network access is the same-origin `fetch` in `api-client.js`: `GET /api/system/mode`, `POST /api/system/mode`, `GET|POST|DELETE /api/auth/session`, the read-only `GET /api/intelligence/decisions`, `GET /api/paper/positions`, `GET /api/paper/positions/:id/outcomes`, `GET /api/paper/journal` and the read-only `GET /api/wallet` (one RPC `getBalance` round trip behind the backend). No WebSocket, signing or wallet connection code is present.
 
 ### Browser APIs
@@ -65,6 +65,6 @@ This repository currently contains a static, mock-driven TRAVIS SCOTT frontend w
 - Reusable `.panel`, `.row`, `.section`, `.chart-panel`, and `.status-dot` patterns
 - Utility classes for toggles, volume bars, metrics, and account surfaces
 
-### Notes for future backend integration
+### Integration boundary
 
-The current frontend is already structured to accommodate a backend replacement by consolidating all content in `mock-data.js` and preserving the DOM rendering patterns in the page scripts. In later phases, the mock data can be swapped for API responses without redesigning the product identity or changing the page flow.
+The existing DOM, styles, navigation, and visual identity remain the source of truth. Each connected view renders backend records as documented above; remaining mock-driven areas are clearly presentation-only. Future API work should preserve that boundary and must not claim that a mock value is server-verified data.

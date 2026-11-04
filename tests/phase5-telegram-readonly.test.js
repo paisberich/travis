@@ -12,12 +12,12 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const {
-  createTelegramBot,
+  createTelegramBot: createTelegramBotImplementation,
   createTelegramTransport,
   describeTelegramConfiguration,
   COMMANDS
 } = require('../backend/telegram/bot');
-const { createTelegramGateway, createBotDataSources } = require('../backend/telegram/gateway');
+const { createTelegramGateway: createTelegramGatewayImplementation, createBotDataSources } = require('../backend/telegram/gateway');
 const { initializeDatabase } = require('../backend/db');
 const { createOperationalStateStore } = require('../backend/system/operational-state');
 const { createPositionManager } = require('../backend/paper/positions');
@@ -35,6 +35,19 @@ function botConfig(overrides = {}) {
     operatorChatIds: [OPERATOR_CHAT],
     ...overrides
   };
+}
+
+function memoryOffsetStore(initial = 0) {
+  let offset = initial;
+  return { get: () => offset, set: (next) => { offset = next; return { ok: true, offset }; } };
+}
+
+function createTelegramBot(options = {}) {
+  return createTelegramBotImplementation({ offsetStore: memoryOffsetStore(), ...options });
+}
+
+function createTelegramGateway(options = {}) {
+  return createTelegramGatewayImplementation({ offsetStore: memoryOffsetStore(), ...options });
 }
 
 /** A scripted fetch that records every call and serves queued Telegram API replies. */
@@ -231,26 +244,17 @@ test('authorized operator gets /help and /start; both say paper-only and never e
   assert.match(start, /LIVE TRADING DISABLED/);
 });
 
-test('unauthorized chat is refused once per window with no system data, then silenced', async () => {
-  const calls = [];
-  const counter = { value: 0 };
+test('unauthorized private chats are silently ignored and never receive refusal messages', async () => {
+  let sourceReads = 0;
   const bot = createTelegramBot({
     config: botConfig(),
-    fetchImpl: scriptedFetch([{}]),
-    now: () => counter.value
+    data: { systemOverview() { sourceReads += 1; return { operational: 'OFF' }; } },
+    fetchImpl: scriptedFetch([{}])
   });
-  await bot.handleUpdate(strangerMessage('/status'));
-  assert.match(lastResponseText(bot), /NOT AUTHORIZED/);
-  assert.equal(lastResponseText(bot).includes('OPERATIONAL'), false);
-
-  const sentCount = bot.sentLog.length;
-  await bot.handleUpdate(strangerMessage('/status'));
-  await bot.handleUpdate(strangerMessage('/positions'));
-  assert.equal(bot.sentLog.length, sentCount, 'repeat offenders are silently ignored (rate limited)');
-
-  counter.value = 61_000;
-  await bot.handleUpdate(strangerMessage('/status'));
-  assert.equal(bot.sentLog.length, sentCount + 1, 'the refusal window re-arms after expiry');
+  assert.equal(await bot.handleUpdate(strangerMessage('/status')), null);
+  assert.equal(await bot.handleUpdate(strangerMessage('/on')), null);
+  assert.equal(bot.sentLog.length, 0, 'unauthorized chats receive no messages');
+  assert.equal(sourceReads, 0, 'unauthorized commands never reach handlers/data sources');
 });
 
 test('a group chat is never an operator, even if its numeric id were allowlisted', async () => {
@@ -261,8 +265,8 @@ test('a group chat is never an operator, even if its numeric id were allowlisted
   });
   const update = privateMessage('/status', OPERATOR_CHAT);
   update.message.chat.type = 'group';
-  await bot.handleUpdate(update);
-  assert.match(lastResponseText(bot), /NOT AUTHORIZED/);
+  assert.equal(await bot.handleUpdate(update), null);
+  assert.equal(bot.sentLog.length, 0, 'group chats are silently ignored');
 });
 
 test('unknown and malformed input produce generic refusals, no data and no interpretation', async () => {
@@ -279,7 +283,8 @@ test('unknown and malformed input produce generic refusals, no data and no inter
   assert.equal(await bot.handleUpdate({ update_id: 42 }), null);
   // A chat without a verified type is not provably the operator: refused fail-closed.
   const typeless = await bot.handleUpdate({ update_id: 43, message: { chat: { id: OPERATOR_CHAT } } });
-  assert.match(typeless, /NOT AUTHORIZED/);
+  assert.equal(typeless, null);
+  assert.equal(bot.sentLog.length, 2, 'an unverified chat type does not get a refusal');
   // No chat at all is unparsable: silently ignored.
   assert.equal(await bot.handleUpdate({ update_id: 44, message: { text: '/status' } }), null);
 });
@@ -397,9 +402,10 @@ test('commands map to REAL backend rows: in-memory SQLite with the real services
   assert.match(health, /DECISIONPROVIDER|PROVIDER:/);
   assert.match(health, /NO SECRETS ARE SHOWN/);
 
-  // Nothing changed in the persisted records: commands are strictly read-only.
-  assert.equal(JSON.stringify(journal.getRecent({ limit: 200 })), journalBefore);
+  // Read-only commands do not mutate financial or position records.
   assert.equal(JSON.stringify(positions.readonly.listPositions({ limit: 200 })), positionsBefore);
+  assert.equal(journal.getRecent({ limit: 200 }).filter((row) => !JSON.stringify(row.payload).includes('telegram')).length,
+    JSON.parse(journalBefore).length);
 });
 
 test('empty data is reported as empty, never as fabricated content', async () => {
@@ -448,17 +454,25 @@ test('the verified wallet view shows only public information', async () => {
 test('secrets never reach messages or logs, even when transport fails', async () => {
   const logs = [];
   const logger = { info: () => {}, warn: (entry) => logs.push(entry), error: (entry) => logs.push(entry) };
-  const failingFetch = async () => { throw new Error('ENOTFOUND api.telegram.org'); };
+  let calls = 0;
   const bot = createTelegramBot({
     config: botConfig(),
-    fetchImpl: failingFetch,
+    fetchImpl: async (_url, init) => {
+      calls += 1;
+      if (calls === 1) return { ok: true, status: 200, json: async () => ({ ok: true, result: [] }) };
+      return new Promise((_resolve, reject) => init.signal.addEventListener('abort', () => {
+        const error = new Error(`failed at https://api.telegram.org/bot${TOKEN}/getUpdates`);
+        error.name = 'AbortError';
+        reject(error);
+      }, { once: true }));
+    },
     logger,
     now: () => 0
   });
   const result = await bot.startPolling();
-  assert.equal(result.ok, true, 'a failing transport never blocks startup; it backs off');
+  assert.equal(result.ok, true, 'successful empty boundary permits polling; subsequent network errors back off');
   await new Promise((resolve) => setTimeout(resolve, 10));
-  bot.stop('test done');
+  await bot.stop('test done');
 
   assert.equal(bot.sentLog.length, 0, 'nothing is delivered when Telegram cannot be reached');
   for (const entry of logs) {
@@ -472,7 +486,7 @@ test('the token is never marked in any normal reply either', async () => {
     fetchImpl: scriptedFetch([{}]),
     now: () => 0
   });
-  for (const command of ['/help', '/start', '/status', '/signals', '/positions', '/trades', '/wallet', '/health']) {
+  for (const command of ['/help', '/start', '/status', '/signals', '/positions', '/trades', '/wallet', '/health', '/on', '/off', '/pause', '/resume', '/stop']) {
     await bot.handleUpdate(privateMessage(command));
     for (const sent of bot.sentLog) {
       assert.equal(sent.text.includes(TOKEN), false);
@@ -481,6 +495,7 @@ test('the token is never marked in any normal reply either', async () => {
 });
 
 test('long polling acknowledges the last update id, so a redelivery never double-answers', async () => {
+  const store = memoryOffsetStore();
   const calls = [];
   const updates = [
     { update_id: 5, message: privateMessage('/help', OPERATOR_CHAT).message },
@@ -488,42 +503,51 @@ test('long polling acknowledges the last update id, so a redelivery never double
   ];
   const bot = createTelegramBot({
     config: botConfig(),
-    fetchImpl: scriptedFetch([{ result: updates }, { result: [] }], calls),
+    offsetStore: store,
+    fetchImpl: scriptedFetch([{ result: [] }, { result: updates }, { result: [] }], calls),
     now: () => 0
   });
 
   const polls = () => calls.filter((call) => call.body.allowed_updates !== undefined);
+  assert.equal((await bot.initializeUpdateBoundary()).ok, true);
   const first = await bot.pollCycle({ wait: false });
   assert.equal(first.ok, true);
-  assert.equal(polls()[0].body.offset, undefined, 'the first cycle has no offset yet');
+  assert.equal(polls()[1].body.offset, undefined, 'the first normal cycle begins after an empty queue boundary');
 
   const second = await bot.pollCycle({ wait: false });
   assert.equal(second.ok, true);
-  assert.equal(polls()[1].body.offset, 7, 'the acknowledged offset is the last update id plus one');
+  assert.equal(polls()[2].body.offset, 7, 'the acknowledged offset is the last update id plus one');
   const answeredCommands = bot.sentLog.length;
   assert.equal(answeredCommands, 2, 'both authorized commands are answered exactly once');
 });
 
 test('overlapping poll triggers share one request and acknowledge only handled updates', async () => {
   const gate = deferred();
+  const store = memoryOffsetStore();
   const calls = [];
   const update = { update_id: 19, message: privateMessage('/help').message };
   const bot = createTelegramBot({
     config: botConfig(),
+    offsetStore: store,
     fetchImpl: async (url, init) => {
       calls.push({ url, init, body: JSON.parse(init.body) });
-      await gate.promise;
-      return { ok: true, status: 200, json: async () => ({ ok: true, result: [update] }) };
+      if (calls.length === 1) return { ok: true, status: 200, json: async () => ({ ok: true, result: [] }) };
+      if (calls.length === 2) {
+        await gate.promise;
+        return { ok: true, status: 200, json: async () => ({ ok: true, result: [update] }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, result: [] }) };
     }
   });
 
+  assert.equal((await bot.initializeUpdateBoundary()).ok, true);
   const first = bot.pollCycle({ wait: false });
   const overlapping = bot.pollCycle({ wait: false });
   assert.strictEqual(overlapping, first);
   await Promise.resolve();
   const polls = () => calls.filter((call) => call.body.allowed_updates !== undefined);
-  assert.equal(polls().length, 1);
-  assert.equal(polls()[0].body.offset, undefined);
+  assert.equal(polls().length, 2);
+  assert.equal(polls()[1].body.offset, undefined);
 
   gate.resolve();
   const result = await first;
@@ -531,27 +555,32 @@ test('overlapping poll triggers share one request and acknowledge only handled u
   assert.equal(bot.sentLog.length, 1);
   const next = await bot.pollCycle({ wait: false });
   assert.equal(next.ok, true);
-  assert.equal(polls().length, 2);
-  assert.equal(polls()[1].body.offset, 20, 'offset advances only after update handler completes');
+  assert.equal(polls().length, 3);
+  assert.equal(polls()[2].body.offset, 20, 'offset advances only after update handler completes');
 });
 
 test('a failed poll request leaves the Telegram offset unchanged for retry', async () => {
   const calls = [];
+  const store = memoryOffsetStore();
   const bot = createTelegramBot({
     config: botConfig(),
+    offsetStore: store,
     fetchImpl: async (_url, init) => {
       const body = JSON.parse(init.body);
       calls.push(body);
-      if (calls.length === 1) throw new Error('synthetic network failure');
+      if (calls.length === 1) return { ok: true, status: 200, json: async () => ({ ok: true, result: [] }) };
+      if (calls.length === 2) throw new Error('synthetic network failure');
       return { ok: true, status: 200, json: async () => ({ ok: true, result: [] }) };
     }
   });
+  assert.equal((await bot.initializeUpdateBoundary()).ok, true);
   const failed = await bot.pollCycle({ wait: false });
   assert.equal(failed.ok, false);
   const retried = await bot.pollCycle({ wait: false });
   assert.equal(retried.ok, true);
   assert.equal(calls[0].offset, undefined);
-  assert.equal(calls[1].offset, undefined, 'a failed request never advances the offset');
+  assert.equal(calls[1].offset, undefined);
+  assert.equal(calls[2].offset, undefined, 'a failed request never advances the offset');
 });
 
 test('gateway shutdown stops timer ticks, aborts polling and waits for active update handlers before SQLite closes', async () => {
@@ -564,6 +593,7 @@ test('gateway shutdown stops timer ticks, aborts polling and waits for active up
       telegram: { driver: 'polling', operatorChatIds: [OPERATOR_CHAT] },
       secrets: { telegramBotToken: TOKEN }
     },
+    offsetStore: memoryOffsetStore(),
     walletReader: {
       async getWalletView() {
         handlerStarted();
@@ -574,6 +604,9 @@ test('gateway shutdown stops timer ticks, aborts polling and waits for active up
     fetchImpl: async (_url, init) => {
       transportCalls.push(init);
       if (transportCalls.length === 1) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, result: [] }) };
+      }
+      if (transportCalls.length === 2) {
         return { ok: true, status: 200, json: async () => ({ ok: true, result: [{
           update_id: 40,
           message: privateMessage('/wallet').message
@@ -588,7 +621,7 @@ test('gateway shutdown stops timer ticks, aborts polling and waits for active up
       });
     }
   });
-  assert.equal(gateway.startPolling().ok, true);
+  assert.equal((await gateway.startPolling()).ok, true);
 
   // Trigger the active gateway interval deterministically without waiting for the 1-second tick.
   await new Promise((resolve) => setTimeout(resolve, 1_020));
@@ -615,23 +648,27 @@ test('gateway shutdown stops timer ticks, aborts polling and waits for active up
 });
 
 test('repeated gateway shutdown calls drain once and do not duplicate cleanup', async () => {
+  let startupCalls = 0;
   const gateway = createTelegramGateway({
     appConfig: {
       telegram: { driver: 'polling', operatorChatIds: [OPERATOR_CHAT] },
       secrets: { telegramBotToken: TOKEN }
     },
-    fetchImpl: async (_url, init) => new Promise((_resolve, reject) => {
-      init.signal.addEventListener('abort', () => {
+    offsetStore: memoryOffsetStore(),
+    fetchImpl: async (_url, init) => {
+      startupCalls += 1;
+      if (startupCalls === 1) return { ok: true, status: 200, json: async () => ({ ok: true, result: [] }) };
+      return new Promise((_resolve, reject) => init.signal.addEventListener('abort', () => {
         const error = new Error('aborted');
         error.name = 'AbortError';
         reject(error);
-      }, { once: true });
-    })
+      }, { once: true }));
+    }
   });
+  assert.equal((await gateway.startPolling()).ok, true);
   const original = gateway.bot.pollCycle;
   let calls = 0;
   gateway.bot.pollCycle = (...args) => { calls += 1; return original(...args); };
-  assert.equal(gateway.startPolling().ok, true);
   const pending = gateway.bot.pollCycle({ wait: false });
   await Promise.resolve();
   const firstStop = gateway.stopPolling();
@@ -670,7 +707,7 @@ test('gateway wiring gates on configuration and mirrors the bot boundary', () =>
     }
   });
   assert.equal(offGateway.bot.started, false);
-  assert.equal(offGateway.startPolling().reason, 'driver_off');
+  assert.deepEqual(offGateway.startPolling(), { ok: false, reason: 'driver_off' });
 
   const noAllowlistGateway = createTelegramGateway({
     appConfig: {
@@ -682,33 +719,33 @@ test('gateway wiring gates on configuration and mirrors the bot boundary', () =>
   assert.equal(noAllowlistGateway.bot.startBlock, 'operator_allowlist_missing');
 });
 
-test('gateway polling can be started and stopped and the interval then holds no work', () => {
+test('gateway polling can be started and stopped and the interval then holds no work', async () => {
   const gateway = createTelegramGateway({
     appConfig: {
       telegram: { driver: 'polling', operatorChatIds: [OPERATOR_CHAT] },
       secrets: { telegramBotToken: 'x' }
     },
-    fetchImpl: scriptedFetch([{ result: [] }])
+    fetchImpl: scriptedFetch([{ result: [] }, { result: [] }])
   });
-  const started = gateway.startPolling();
+  const started = await gateway.startPolling();
   assert.equal(started.ok, true);
   assert.equal(gateway.isPolling(), true);
-  gateway.stopPolling();
+  await gateway.stopPolling();
   assert.equal(gateway.isPolling(), false);
 });
 
 test('the read-only contract: no request-driven change path is exported by the module', () => {
-  const bot = createTelegramBot({ config: botConfig(), fetchImpl: scriptedFetch([{}]) });
-  // The whole surface is: handleUpdate, pollCycle, startPolling, stop, sentLog. No start/stop
-  // execution, no kill-switch toggle, no position open/close, no journal append.
-  const surface = Object.keys(bot);
-  for (const forbidden of ['scan', 'evaluate', 'openPosition', 'closePosition', 'append', 'setKillSwitch', 'sign', 'broadcast']) {
+  const bot = createTelegramBot({ config: botConfig(), fetchImpl: scriptedFetch([{}]) });    // The surface exposes only routed controls; no trading execution, position mutation,
+    // journal append or wallet-signing method is exported.
+    const surface = Object.keys(bot);
+    for (const forbidden of ['scan', 'evaluate', 'openPosition', 'closePosition', 'append', 'setKillSwitch', 'sign', 'broadcast']) {
     assert.equal(surface.includes(forbidden), false, `${forbidden} must not exist on the bot surface`);
   }
   assert.deepEqual(
-    bot.readOnly.slice().sort(),
+    [...bot.readOnly, ...bot.controls].slice().sort(),
     COMMANDS.slice().sort(),
-    'the read-only command set is exactly the published answer'
+    'the published read/control command sets cover the complete API surface'
+
   );
 });
 

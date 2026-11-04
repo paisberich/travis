@@ -12,6 +12,7 @@ const { createOperationalGate } = require('../system/operational-state');
 const { createPositionManager, DEFAULT_UNKNOWN_DEPTH_FALLBACK_BPS } = require('../paper/positions');
 const { createPaperAccount } = require('../paper/account');
 const { createTradeJournal, JOURNAL_STAGES } = require('../paper/journal');
+const { reconcilePaperAccounting } = require('../paper/reconciliation');
 const {
   OUTCOME_CHECKPOINTS_MINUTES,
   DEFAULT_MAX_GRACE_MS,
@@ -323,6 +324,29 @@ function createIntelligencePipeline({
       at: decisionAt
     });
 
+    let trustedEntry = null;
+    let riskDecision = decision;
+    if (decision?.decision === 'BUY') {
+      try {
+        trustedEntry = trustedPrices.getTrustedPrice({ tokenAddress: vector.tokenAddress, at });
+        if (trustedEntry?.ok && typeof trustedPrices.validateObservation === 'function') {
+          const verified = trustedPrices.validateObservation({
+            observation: trustedEntry,
+            tokenAddress: vector.tokenAddress,
+            at
+          });
+          trustedEntry = verified?.ok ? { ...trustedEntry, ...verified } : { ok: false, code: verified?.code ?? 'price_validation_unavailable' };
+        } else if (trustedEntry?.ok) {
+          trustedEntry = { ok: false, code: 'price_validation_unavailable' };
+        } else if (!trustedEntry) {
+          trustedEntry = { ok: false, code: 'price_unavailable' };
+        }
+      } catch {
+        trustedEntry = { ok: false, code: 'price_source_unavailable' };
+      }
+      if (trustedEntry.ok) riskDecision = { ...decision, proposedEntry: trustedEntry.priceUsd };
+    }
+
     const requestedSize = Number(decision?.proposedPositionSizeUsd ?? config.paper?.positionSizeUsd ?? riskLimits.maxPositionSizeUsd);
     const slippage = quoteSlippageBps({
       sizeUsd: Number.isFinite(requestedSize) ? requestedSize : null,
@@ -333,13 +357,21 @@ function createIntelligencePipeline({
       ? requestedSize * (1 + feeBps / 10_000)
       : null;
 
+    const riskVector = trustedEntry?.ok
+      ? { ...vector, trustedEntryPriceUsd: trustedEntry.priceUsd }
+      : vector;
     const assessment = risk.assess({
-      decision: evaluation.ok ? decision : null,
-      vector,
+      decision: evaluation.ok && (decision?.decision !== 'BUY' || trustedEntry?.ok) ? riskDecision : null,
+      vector: riskVector,
       slippageBps: slippage.bps,
       estimatedDebitUsd
     });
-    const riskRecordId = recordRisk({ vector, decision: evaluation.ok ? decision : null, assessment, at });
+    const riskRecordId = recordRisk({
+      vector: riskVector,
+      decision: evaluation.ok && (decision?.decision !== 'BUY' || trustedEntry?.ok) ? riskDecision : null,
+      assessment,
+      at
+    });
 
     journal.append({
       stage: 'risk_decision',
@@ -371,10 +403,14 @@ function createIntelligencePipeline({
 
     if (!assessment.executable) {
       const blocked = assessment.allowed === false;
+      const missingTrustedEntry = decision?.decision === 'BUY' && !trustedEntry?.ok;
+      const trustedEntryCode = trustedEntry?.code ?? 'price_unavailable';
       result.execution = {
         executed: false,
-        reason: blocked ? 'risk_rejected' : 'no_actionable_intent',
-        reasons: assessment.reasons.map((reason) => reason.code)
+        reason: missingTrustedEntry ? trustedEntryCode : blocked ? 'risk_rejected' : 'no_actionable_intent',
+        reasons: missingTrustedEntry
+          ? [...assessment.reasons.map((reason) => reason.code), trustedEntryCode]
+          : assessment.reasons.map((reason) => reason.code)
       };
       if (blocked) {
         journal.append({
@@ -396,10 +432,44 @@ function createIntelligencePipeline({
         result.execution = { executed: false, reason: operationalBlockCode() };
         return result;
       }
+      if (!trustedEntry?.ok) {
+        result.execution = { executed: false, reason: trustedEntry?.code ?? 'price_unavailable' };
+        journal.append({
+          stage: 'execution_blocked',
+          tokenAddress: vector.tokenAddress,
+          summary: `Blocked BUY: no trusted entry price (${trustedEntry?.code ?? 'price_unavailable'}).`,
+          payload: { code: trustedEntry?.code ?? 'price_unavailable', reason: decision.decision },
+          at
+        });
+        return result;
+      }
+      // The reconciliation check runs immediately before the only action that can create new
+      // exposure. A corrupted ledger, fill or position reference blocks the entry instead of
+      // adding another record on top of inconsistent accounting.
+      const integrity = accountingIntegrity();
+      if (!integrity.ok) {
+        const references = [...new Set(integrity.findings
+          .filter((finding) => finding.severity === 'critical' || finding.severity === 'error')
+          .map((finding) => `${finding.entity}:${finding.reference ?? 'unknown'}`))].slice(0, 5);
+        result.execution = {
+          executed: false,
+          reason: 'accounting_integrity_failed',
+          findings: integrity.blockingFindings
+        };
+        journal.append({
+          stage: 'execution_blocked',
+          tokenAddress: vector.tokenAddress,
+          summary: `Blocked BUY: paper accounting reconciliation found ${integrity.blockingFindings} inconsistent record(s).`,
+          payload: { reason: 'accounting_integrity_failed', references },
+          at
+        });
+        return result;
+      }
       const opened = positions.openPosition({
-        decision,
-        vector,
+        decision: riskDecision,
+        vector: riskVector,
         candidate,
+        entryObservation: trustedEntry,
         at,
         writeAudit: ({ position, fill }) => {
           journal.append({
@@ -648,15 +718,24 @@ function createIntelligencePipeline({
   }
 
   /** Engages or releases the kill switch and journals the state change. */
-  function setKillSwitch(engaged, { reason = null, actor = 'system', at = now() } = {}) {
-    const state = risk.setKillSwitch(engaged, { reason, actor });
+  function setKillSwitch(engaged, { reason = null, actor = 'system', source = 'internal', at = now(), persist = true, recover = false } = {}) {
+    const state = risk.setKillSwitch(engaged, { reason, actor, source, persist, recover });
     journal.append({
       stage: 'system',
-      summary: `Kill switch ${state.killSwitch ? 'engaged' : 'released'} by ${actor}${state.reason ? ` (${state.reason})` : ''}.`,
+      summary: state.ok === false
+        ? `Kill switch change failed for ${actor}: ${state.error}.`
+        : `Kill switch ${state.killSwitch ? 'engaged' : 'released'} by ${actor}${state.reason ? ` (${state.reason})` : ''}.`,
       payload: state,
       at
     });
     return state;
+  }
+
+  // A configured startup emergency stop is one-way: true may engage a persisted false state,
+  // but false never overrides a stop already stored by an operator. Failed writes leave the
+  // process-local risk engine fail-closed and are reflected in readiness/status.
+  if (config.risk?.killSwitch === true && !risk.isKillSwitchEngaged()) {
+    setKillSwitch(true, { reason: 'configured_at_startup', actor: 'config', source: 'configuration' });
   }
 
   function getRecentDecisions({ limit = 20 } = {}) {
@@ -739,6 +818,36 @@ function createIntelligencePipeline({
     };
   }
 
+  /**
+   * Read-only accounting integrity check shared by the read endpoint and the new-entry gate.
+   * `ok` here means "no inconsistent record was found"; an empty account is consistent, so the
+   * first simulated entry is never blocked merely because no history exists yet.
+   */
+  function accountingIntegrity() {
+    let report;
+    try {
+      report = reconcilePaperAccounting({ db });
+    } catch {
+      return {
+        ok: false,
+        findings: [{
+          severity: 'critical',
+          entity: 'accounting',
+          reference: 'unavailable',
+          explanation: 'Paper accounting could not be reconciled from the database.'
+        }],
+        blockingFindings: 1,
+        unsupported: [],
+        checked: { positions: null, fills: null, ledgerEntries: null, journalEntries: null, account: null },
+        readOnly: true,
+        errorCode: 'accounting_integrity_unavailable'
+      };
+    }
+    const findings = Array.isArray(report.findings) ? report.findings : [];
+    const blocking = findings.filter((finding) => finding.severity === 'critical' || finding.severity === 'error');
+    return { ...report, ok: blocking.length === 0, blockingFindings: blocking.length, findings };
+  }
+
   return {
     evaluateCandidate,
     evaluateLatestScan,
@@ -751,10 +860,23 @@ function createIntelligencePipeline({
     getRecentDecisions,
     getRecentRiskDecisions,
     getStatus,
+    reconcileAccounting: () => reconcilePaperAccounting({ db }),
+    getAccountingIntegrity: accountingIntegrity,
     // Read-only handle only: an exported pipeline cannot open a position without the risk gate
     // because the raw manager (with its `openPosition`) is never handed out (L-14).
     positions: positions.readonly,
-    risk,
+    risk: Object.freeze({
+      assess: (...args) => risk.assess(...args),
+      getState: () => risk.getState(),
+      isKillSwitchEngaged: () => risk.isKillSwitchEngaged(),
+      getKillSwitchReason: () => risk.getKillSwitchReason(),
+      setKillSwitch: (engaged, options = {}) => {
+        if (options.persist === false || options.recover === true) {
+          return { ok: false, persisted: false, error: 'kill_switch_control_not_authorized', killSwitch: true };
+        }
+        return setKillSwitch(engaged, options);
+      }
+    }),
     journal,
     account: positions.account,
     priceSource: trustedPrices,
@@ -781,6 +903,7 @@ module.exports = {
   createPaperAccount,
   createTradeJournal,
   JOURNAL_STAGES,
+  reconcilePaperAccounting,
   OUTCOME_CHECKPOINTS_MINUTES,
   DEFAULT_MAX_GRACE_MS,
   DEFAULT_UNKNOWN_DEPTH_FALLBACK_BPS,

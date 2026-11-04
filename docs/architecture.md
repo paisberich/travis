@@ -1,8 +1,8 @@
-# TRYN Architecture (Phases 1–3)
+# TRYN Architecture
 
 ## Boundaries
 
-TRYN's backend is a Node.js 18+ Express application using SQLite through `better-sqlite3`. The existing TRAVIS SCOTT frontend is an independent, static, mock-driven UI. Phase 2 does not change its files or connect it to live data.
+TRYN's backend is a Node.js 22+ Express application using SQLite through `better-sqlite3`. The existing TRAVIS SCOTT frontend remains vanilla HTML/CSS/JavaScript and is served same-origin from an explicit asset allowlist. Connected control and data views consume backend records; the market-watch presentation and selected home dashboard tiles remain simulated. Operational state, operator sessions, Telegram controls and scheduler activity are server-authoritative; browser state is not execution authority.
 
 The backend market layer is isolated under `backend/market` and depends on provider interfaces instead of leaking DexScreener or Helius response objects into scanner and ranking code.
 
@@ -208,8 +208,9 @@ migration adds columns idempotently on a database that already carries them (SQL
 
 Every state-changing route sits behind one operator gate in `backend/app.js`: `POST /api/scan`,
 `POST /api/intelligence/evaluate`, `POST /api/paper/monitor`,
-`POST /api/paper/positions/:positionId/close` and `POST /api/control/kill-switch`. It is
-fail-closed: with no `TRYN_CONTROL_TOKEN` configured the route answers `503 control_disabled`, and
+`POST /api/paper/positions/:positionId/close`, `POST /api/control/kill-switch` and
+`POST /api/system/mode`. It is fail-closed: with no credential configured the route answers `503
+control_disabled`, and
 with one configured a missing or wrong `x-tryn-control-token` header answers `401 unauthorized`
 and is journaled without the presented value. The comparison is constant-time and refuses a
 length mismatch before comparing. The gate runs before body validation and before the evaluate
@@ -225,8 +226,10 @@ adds per-operator identity and scoping on top of the same gate.
 `system_metadata` under `operational_state` and each change appends a row to
 `operational_state_events` (previous mode, new mode, actor, source, reason, timestamp) inside one
 transaction; migration `0006-phase4-operational-state` creates the audit table and the session
-table. Migration seeding is idempotent, so a new or unrecorded installation starts `OFF` while an
-operator's recorded value is restored after a restart. The read path fails closed: an unreadable or
+table. Migration seeding is idempotent, so a new or unrecorded installation starts `OFF`. A
+persisted `ON` is downgraded to a verified `OFF` by `startServer()` at every process start and the
+reset is audited (`source: startup`, `reason: restart_reset`), so a restart cannot silently resume
+activity; the operator must enable the system again. The read path fails closed: an unreadable or
 unparseable value, and a value that was never recorded at all, are *unverifiable* — reported as
 `mode: 'UNKNOWN'` with `available: false`, never as a verified `OFF` and never as `ON`.
 
@@ -254,8 +257,10 @@ value in an `HttpOnly`, `SameSite=Strict` cookie (`Secure` when the request is H
 CSRF value the browser echoes in `x-tryn-csrf` on state-changing requests. Only SHA-256 digests of
 the session and CSRF values are stored, so a database read cannot replay a session; expired or
 revoked rows are pruned, and failed attempts are throttled per process. The credential itself never
-reaches the browser and there is no fallback credential: while `TRYN_CONTROL_TOKEN` is unset,
-session creation answers `503 control_disabled`. `backend/frontend/assets.js` serves the existing
+reaches the browser and there is no fallback credential: until a private credential file (see
+`backend/auth/operator-credential.js`) or `TRYN_CONTROL_TOKEN` is configured, session creation
+answers `503 control_disabled`. Rotation revokes existing sessions by changing the stored
+credential fingerprint. `backend/frontend/assets.js` serves the existing
 TRAVIS SCOTT pages same-origin from an explicit filename allowlist with no directory serving, so the
 session cookie needs no cross-origin policy and `.env`, the SQLite database, the backend sources
 and package files are never reachable over HTTP.
@@ -270,6 +275,10 @@ rather than a fleet.
 
 ## Safety and deliberate exclusions
 
-`LIVE` remains rejected by the system-mode validator, and no phase adds a route, provider or configuration path that can enable it. No phase adds wallet handling, private-key signing, transaction broadcasting, Jupiter/Jito execution, real order placement or live positions. Phase 4 component 1 adds the persisted operational state, the browser session boundary and same-origin asset serving; it adds no scheduler and no Telegram integration, and the operational state is not a path to live execution — turning it ON still leaves the risk engine and the kill switch as the authorities. Per-operator identity, scoping and rotation, Telegram and the orchestrator remain Phase 4 work.
+`LIVE` remains rejected by the system-mode validator, and no phase adds a route, provider or configuration path that can enable it. No phase adds wallet handling, private-key signing, transaction broadcasting, Jupiter/Jito execution, real order placement or live positions. Operational `OFF`/`ON`, persisted autonomy pause and the durable kill switch are distinct controls: turning operational state ON does not start disabled autonomy, clear its pause, release the risk kill switch or enable LIVE.
 
-Tests use mocked provider responses and injected `fetch` implementations. Running the complete suite requires no API keys, opens no sockets and makes no live market or model requests.
+The Phase 4 frontend is connected selectively to persisted state, decision, paper position, trade journal and read-only wallet views; the existing vanilla design and remaining mock-driven presentation surfaces are retained. Operator authentication is a single shared token with an HttpOnly browser session and CSRF protection, not per-person identity or scoped roles. Telegram is opt-in polling: allowlisted private chats can read backend data and issue `/on`, `/off`, `/pause`, `/resume` and `/stop`; outbound notifications are not implemented. The Mini App validates Telegram `initData` server-side and receives a short-lived read-only token; it cannot authorize operator controls.
+
+The Phase 6 scheduler is opt-in and process-local. It coordinates monitoring, scan and evaluation on bounded single-flight timers, requires a fresh scheduler scan before evaluation, checks persisted operational/autonomy/risk gates, and drains active tasks during shutdown. Migration `0010-phase6-scheduler-jobs` records bounded durable job outcomes; abandoned `running` jobs are marked `interrupted` on restart and are never automatically replayed. If recovery persistence is unavailable, enabled scheduler startup fails closed. PAPER lifecycle/accounting is simulated and reconciled read-only; provider, Telegram, HTTPS, durable-host storage and deployed backup/restore remain unverified until separately exercised.
+
+Tests use deterministic fixtures and injected transports. The full local test suite, two real local HTTP/SQLite smoke scripts, and code-level checks do not prove external provider or Telegram connectivity, production ingress, durability across host failure, or suitability for real capital. See `docs/security.md`, `docs/operations.md`, `docs/live-readiness.md` and `docs/phase7-hosting-decision.md` for observed boundaries and deferred verification.

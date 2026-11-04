@@ -12,7 +12,7 @@ const {
   createHttpDecisionProvider,
   createDecisionService,
   normalizeDecision,
-  createRiskEngine,
+  createRiskEngine: createPersistedRiskEngine,
   DEFAULT_RISK_LIMITS,
   createPositionManager,
   createTradeJournal,
@@ -28,6 +28,12 @@ const {
 const { parseDecisionText } = require('../backend/intelligence/decision-schema');
 const { createHeuristicProvider: heuristicFromProviders } = require('../backend/intelligence/providers');
 const { operatorConfig, withOperator } = require('./helpers/operator');
+
+const { createVerifiedRiskStore } = require('./helpers/risk');
+
+function createRiskEngine(options = {}) {
+  return createPersistedRiskEngine({ ...options, store: options.store ?? createVerifiedRiskStore(options.killSwitch) });
+}
 
 const TOKEN_ADDRESS = 'So11111111111111111111111111111111111111112';
 const PAIR_ADDRESS = '11111111111111111111111111111111';
@@ -135,7 +141,7 @@ async function withDatabase(run) {
  * instead of weakening the requirement.
  */
 function riskGateFor(limits = {}) {
-  return createRiskEngine({ systemMode: 'PAPER', limits: { ...DEFAULT_RISK_LIMITS, ...limits } });
+  return createRiskEngine({ systemMode: 'PAPER', limits: { ...DEFAULT_RISK_LIMITS, ...limits }, store: createVerifiedRiskStore() });
 }
 
 // ---------------------------------------------------------------------------
@@ -421,9 +427,12 @@ test('risk engine enforces the kill switch, loss cooldown and AI-override reject
   assert.equal(killed.allowed, false);
   assert.ok(killed.reasons.some((reason) => reason.code === 'kill_switch'));
 
-  assert.equal(killEngine.setKillSwitch(false, { reason: 'operator_clear', actor: 'test' }).killSwitch, false);
-  assert.equal(killEngine.assess(riskInput()).allowed, true);
+  const released = killEngine.setKillSwitch(false, { reason: 'operator_clear', actor: 'test' });
+  assert.equal(released.ok, true);
+  assert.equal(killEngine.isKillSwitchEngaged(), false, 'a verified persisted stop can be released');
   assert.equal(killEngine.setKillSwitch(true, { reason: 'operator_halt', actor: 'test' }).reason, 'operator_halt');
+  assert.equal(killEngine.isKillSwitchEngaged(), true);
+  assert.equal(killEngine.assess(riskInput()).allowed, false);
 
   const cooldownEngine = createRiskEngine({ systemMode: 'PAPER' });
   cooldownEngine.registerLoss({ amountUsd: 12 });
@@ -511,7 +520,11 @@ test('paper position manager persists simulated fills, exposure and realized P&L
       source: 'test'
     };
 
-    const opened = manager.openPosition({ decision, vector });
+    const opened = manager.openPosition({
+      decision,
+      vector,
+      entryObservation: { tokenAddress: TOKEN_ADDRESS, priceUsd: 1, observedAt: iso(), source: 'test' }
+    });
     assert.equal(opened.opened, true);
     assert.equal(opened.position.status, 'open');
     // Base slippage 150 bps plus pool impact of round(25 / 120000 * 10000) = 2 bps.
@@ -552,18 +565,15 @@ test('paper position manager fails closed without a trusted price source', async
     const manager = createPositionManager({ db, riskGate: riskGateFor() });
     const opened = manager.openPosition({ decision: decisionFixture(), vector: extractFeatures(makeCandidate()) });
 
-    const closed = manager.closePosition(opened.position.id, {
-      observation: { tokenAddress: TOKEN_ADDRESS, priceUsd: 1.5, observedAt: iso(), source: 'test' },
-      reason: 'no_price_source'
-    });
-    assert.equal(closed.closed, false);
-    assert.equal(closed.reason, 'price_validation_unavailable');
-    assert.equal(manager.getPosition(opened.position.id).status, 'open');
-    assert.equal(manager.getFills(opened.position.id).length, 1);
+    assert.equal(opened.opened, false);
+    assert.equal(opened.reason, 'price_validation_unavailable');
+    assert.equal(manager.getOpenPositions().length, 0);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM paper_positions').get().n, 0);
+    assert.equal(manager.account.availableCashUsd(), 1000);
 
-    const marked = manager.markToMarket({ positionId: opened.position.id, observation: { priceUsd: 1.5 } });
+    const marked = manager.markToMarket({ positionId: 1, observation: { priceUsd: 1.5 } });
     assert.equal(marked.updated, 0);
-    assert.equal(marked.code, 'price_validation_unavailable');
+    assert.equal(marked.code, 'position_not_found');
   });
 });
 
@@ -571,7 +581,11 @@ test('losing paper trades are tracked as daily realized loss', async () => {
   await withDatabase((db) => {
     const priceSource = createPriceSource({ db });
     const manager = createPositionManager({ db, priceSource, riskGate: riskGateFor() });
-    const opened = manager.openPosition({ decision: decisionFixture(), vector: extractFeatures(makeCandidate()) });
+    const opened = manager.openPosition({
+      decision: decisionFixture(),
+      vector: extractFeatures(makeCandidate()),
+      entryObservation: { tokenAddress: TOKEN_ADDRESS, priceUsd: 1, observedAt: iso(), source: 'test' }
+    });
     const closed = manager.closePosition(opened.position.id, {
       observation: { tokenAddress: TOKEN_ADDRESS, priceUsd: 0.5, observedAt: iso(), source: 'test' },
       reason: 'stop_loss'

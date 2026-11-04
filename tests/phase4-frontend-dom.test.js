@@ -92,12 +92,18 @@ function bootFrontend(handler) {
     console,
     document,
     window: {},
+    setTimeout,
+    clearTimeout,
+    AbortController,
     fetch: (url, init) => {
       const call = { method: (init && init.method) || 'GET', url, init };
       calls.push(call);
-      // The page also reads the real persisted intelligence records; a test scripts that
-      // separately so the state-machine cases below only have to answer the control routes.
+      // Dashboard reads have independent safe fixtures; state-machine cases only need to
+      // answer the system control and decision routes.
       if (String(url).startsWith('/api/intelligence/decisions')) return recordsHandler(call);
+      if (url === '/api/intelligence/status') return Promise.resolve({ status: 200, text: async () => JSON.stringify({ account: { simulated: true, cashUsd: 0, realizedPnlUsd: 0 } }) });
+      if (String(url).startsWith('/api/paper/positions')) return Promise.resolve({ status: 200, text: async () => JSON.stringify({ simulated: true, openPositions: [] }) });
+      if (String(url).startsWith('/api/paper/journal')) return Promise.resolve({ status: 200, text: async () => JSON.stringify({ simulated: true, entries: [] }) });
       if (!current) throw new Error(`unexpected request: ${call.method} ${url}`);
       return current(call);
     }
@@ -119,7 +125,7 @@ function bootFrontend(handler) {
 }
 
 /** Lets the async load/toggle chains settle. */
-async function settle(rounds = 5) {
+async function settle(rounds = 20) {
   for (let i = 0; i < rounds; i += 1) await new Promise((resolve) => setImmediate(resolve));
 }
 
@@ -127,7 +133,7 @@ async function settle(rounds = 5) {
 function modeHandler(mode) {
   return async () => ({
     status: 200,
-    text: async () => JSON.stringify({ mode, operational: mode === 'ON', persisted: true, liveTradingEnabled: false })
+    text: async () => JSON.stringify({ mode, operational: mode === 'ON', available: true, verified: true, persisted: true, paperTradingOnly: true, liveTradingEnabled: false })
   });
 }
 
@@ -148,6 +154,9 @@ test('criterion 9: the page renders the state the backend returns, never a local
   // Loading the page reads state and persisted records and nothing else: no scan, no evaluation.
   assert.deepEqual(ui.calls.map((call) => call.url).sort(), [
     '/api/intelligence/decisions?limit=10',
+    '/api/intelligence/status',
+    '/api/paper/journal?limit=50',
+    '/api/paper/positions?limit=10',
     '/api/system/mode'
   ]);
   assert.ok(ui.calls.every((call) => call.method === 'GET'), 'loading the page must only read');
@@ -165,21 +174,60 @@ test('criterion 9: the page renders the state the backend returns, never a local
   assert.equal(ui.element('powerNote').textContent, OFF_NOTE);
   assert.equal(ui.element('powerAuthForm').hidden, true, 'no key is asked for until a 401 or 403');
   // The figures follow the confirmed state rather than any local guess.
-  assert.equal(ui.element('activityMessage').textContent, 'TRAVIS SCOTT is currently offline.');
+  assert.equal(ui.element('activityMessage').textContent, 'NO PERSISTED PAPER ACTIVITY');
+  assert.equal(ui.element('metricBalance').textContent, '$0.00 · PAPER');
+  assert.equal(ui.element('metricWinRate').textContent, 'UNAVAILABLE');
 
   // A second page load answering ON renders ON: the display is driven by the response.
   const online = bootFrontend(modeHandler('ON'));
   await settle();
   assert.equal(online.element('powerBtn').textContent, 'ON');
   assert.equal(online.element('powerBtn').getAttribute('aria-pressed'), 'true');
-  assert.equal(online.element('statusText').textContent, 'ONLINE');
+  assert.equal(online.element('statusText').textContent, 'OPERATIONAL · PAPER');
   assert.equal(online.element('powerNote').textContent, ON_NOTE);
-  assert.equal(online.element('activityMessage').textContent, 'TRAVIS SCOTT is now online. Monitoring markets.');
+  assert.equal(online.element('activityMessage').textContent, 'NO PERSISTED PAPER ACTIVITY');
+});
+
+test('HOME mode rejects HTTP 200 responses without authoritative persisted PAPER mode confirmation', async (t) => {
+  const invalidBodies = [
+    ['missing mode', { operational: true, available: true, verified: true, persisted: true, paperTradingOnly: true, liveTradingEnabled: false }],
+    ['missing persistence verification', { mode: 'ON', operational: true, paperTradingOnly: true, liveTradingEnabled: false }],
+    ['contradictory operational flag', { mode: 'ON', operational: false, available: true, verified: true, persisted: true, paperTradingOnly: true, liveTradingEnabled: false }],
+    ['unexpected LIVE mode', { mode: 'LIVE', operational: true, available: true, verified: true, persisted: true, paperTradingOnly: true, liveTradingEnabled: false }]
+  ];
+  for (const [label, body] of invalidBodies) {
+    await t.test(label, async () => {
+      const ui = bootFrontend(modeHandler('OFF'));
+      await settle();
+      ui.respondWith(async (call) => call.method === 'POST' && call.url === '/api/system/mode'
+        ? { status: 200, text: async () => JSON.stringify(body) }
+        : modeHandler('OFF')());
+      ui.element('powerBtn').fire('click');
+      await settle();
+      assert.equal(ui.element('powerBtn').textContent, 'OFF', 'the previous authoritative state is retained');
+      assert.equal(ui.element('powerBtn').getAttribute('aria-pressed'), 'false');
+      assert.equal(ui.element('powerNote').classList.contains('is-error'), true);
+      assert.match(ui.element('powerNote').textContent, /UNVERIFIED|INCONSISTENT/);
+    });
+  }
+});
+
+test('HOME mode accepts only a validated explicit PAPER-mode confirmation for the requested transition', async () => {
+  const ui = bootFrontend(modeHandler('OFF'));
+  await settle();
+  ui.respondWith(async (call) => call.method === 'POST' && call.url === '/api/system/mode'
+    ? { status: 200, text: async () => JSON.stringify({ mode: 'ON', operational: true, available: true, verified: true, persisted: true, paperTradingOnly: true, liveTradingEnabled: false }) }
+    : modeHandler('OFF')());
+  ui.element('powerBtn').fire('click');
+  await settle();
+  assert.equal(ui.element('powerBtn').textContent, 'ON');
+  assert.equal(ui.element('powerBtn').getAttribute('aria-pressed'), 'true');
+  assert.equal(ui.element('powerNote').textContent, ON_NOTE);
 });
 
 test('criterion 9: a pending save shows a pending state and does not display the new state yet', async () => {
   const ui = bootFrontend(modeHandler('OFF'));
-  await settle();
+  await settle(30);
 
   const deferred = deferredHandler();
   ui.respondWith(deferred.handler);
@@ -200,7 +248,7 @@ test('criterion 9: a pending save shows a pending state and does not display the
   await settle(1);
   assert.equal(ui.calls.length, pendingCalls, 'a click during a save is ignored');
 
-  deferred.respond(200, { mode: 'ON', operational: true, changed: true });
+  deferred.respond(200, { mode: 'ON', operational: true, available: true, verified: true, persisted: true, paperTradingOnly: true, liveTradingEnabled: false, changed: true });
   await settle();
 
   const saves = ui.calls.filter((call) => call.method === 'POST');
@@ -212,7 +260,7 @@ test('criterion 9: a pending save shows a pending state and does not display the
   assert.equal(button.getAttribute('aria-pressed'), 'true');
   assert.equal(button.disabled, false);
   assert.equal(ui.element('powerNote').textContent, ON_NOTE);
-  assert.equal(ui.element('statusText').textContent, 'ONLINE');
+  assert.equal(ui.element('statusText').textContent, 'OPERATIONAL · PAPER');
 });
 
 test('criterion 9: a failed request keeps the last confirmed state and reports a recoverable error', async () => {
@@ -233,7 +281,7 @@ test('criterion 9: a failed request keeps the last confirmed state and reports a
   assert.equal(button.getAttribute('aria-pressed'), 'false');
   assert.equal(note.textContent, 'Operator control is disabled on the server.');
   assert.equal(note.classList.contains('is-error'), true, 'the failure must be visible');
-  assert.equal(ui.element('statusText').textContent, 'OFFLINE');
+  assert.equal(ui.element('statusText').textContent, 'LAST CONFIRMED · OFF');
   assert.equal(ui.element('powerAuthForm').hidden, true, 'a server refusal is not a missing session');
 
   // An unreachable backend.
@@ -248,7 +296,7 @@ test('criterion 9: a failed request keeps the last confirmed state and reports a
   // A failing state read reports the same way instead of showing a state it never got.
   const offline = bootFrontend(async () => { throw new Error('socket closed'); });
   await settle();
-  assert.equal(offline.element('powerBtn').textContent, 'OFF');
+  assert.equal(offline.element('powerBtn').textContent, '—');
   assert.equal(offline.element('powerBtn').disabled, false);
   assert.match(offline.element('powerNote').textContent, /unreachable/i);
 });
@@ -280,7 +328,7 @@ test('criterion 9: an unauthorized change reveals the key form, and the typed ke
     }
     if (call.method === 'POST' && call.url === '/api/system/mode') {
       if (!authenticated) return { status: 401, text: async () => JSON.stringify({ error: 'unauthorized' }) };
-      return { status: 200, text: async () => JSON.stringify({ mode: 'ON', changed: true }) };
+      return { status: 200, text: async () => JSON.stringify({ mode: 'ON', operational: true, available: true, verified: true, persisted: true, paperTradingOnly: true, liveTradingEnabled: false, changed: true }) };
     }
     return modeHandler(authenticated ? 'ON' : 'OFF')();
   });
@@ -339,7 +387,7 @@ test('criterion 9: the page stays inert rather than pretending to be online when
   await settle();
 
   const button = elements.get('powerBtn');
-  assert.equal(button.textContent, 'OFF');
+  assert.equal(button.textContent, '—');
   assert.equal(button.classList.contains('is-on'), false);
   assert.equal(button.disabled, true);
   assert.equal(elements.get('powerNote').textContent, 'CONTROL CLIENT UNAVAILABLE');

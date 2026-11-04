@@ -51,6 +51,16 @@ function createRiskEngine({
   let stateError = null;
   let killSwitchEngaged = Boolean(killSwitch);
   let activeKillSwitchReason = killSwitchReason ?? (killSwitchEngaged ? 'configured_at_startup' : null);
+  let killSwitchStateVerified = Boolean(store);
+  let persistenceAvailable = Boolean(store);
+  // Read-only verification must not erase evidence that a required durable write failed.
+  // Only a subsequent successful authorized persisted change can clear this latch.
+  let persistenceFailureLatched = false;
+  if (!store) {
+    killSwitchEngaged = true;
+    activeKillSwitchReason = 'risk_state_unavailable';
+    stateError = 'Persistent risk state is unavailable.';
+  }
   let lastLossAt = null;
   const recentSignals = new Map();
 
@@ -61,9 +71,11 @@ function createRiskEngine({
       if (persistedKillSwitch) {
         killSwitchEngaged = persistedKillSwitch.engaged;
         activeKillSwitchReason = persistedKillSwitch.reason;
-      } else if (killSwitchEngaged) {
-        store.setKillSwitch({ engaged: true, reason: activeKillSwitchReason, actor: 'config', at: now() });
+      } else {
+        throw new Error('Persisted kill-switch state is missing or unavailable.');
       }
+      killSwitchStateVerified = true;
+      persistenceAvailable = true;
 
       const persistedLoss = store.getLastLossAt();
       if (persistedLoss !== null) {
@@ -74,12 +86,58 @@ function createRiskEngine({
       for (const signal of store.listSignals()) recentSignals.set(signal.tokenAddress, signal.registeredAt);
     } catch (error) {
       stateError = error.message;
+      persistenceFailureLatched = true;
       killSwitchEngaged = true;
+      killSwitchStateVerified = false;
+      persistenceAvailable = false;
       activeKillSwitchReason = 'risk_state_unavailable';
     }
   }
 
   hydrate();
+
+  function verifyKillSwitchState({ force = false } = {}) {
+    if (persistenceFailureLatched) {
+      killSwitchEngaged = true;
+      killSwitchStateVerified = false;
+      persistenceAvailable = false;
+      activeKillSwitchReason = 'risk_state_unavailable';
+      return false;
+    }
+    if (!store || typeof store.getKillSwitch !== 'function') {
+      killSwitchEngaged = true;
+      killSwitchStateVerified = false;
+      persistenceAvailable = false;
+      activeKillSwitchReason = 'risk_state_unavailable';
+      stateError = 'Persistent risk state is unavailable.';
+      return false;
+    }
+    try {
+      // Production SQLite stores expose a bounded durable write/read-back probe. Lightweight
+      // injected stores retain the documented test/library adapter contract and are validated by
+      // their authoritative read method rather than being mistaken for the production backend.
+      if (typeof store.verifyPersistence === 'function') {
+        store.verifyPersistence({ force });
+      }
+      const persisted = store.getKillSwitch();
+      if (!persisted || typeof persisted.engaged !== 'boolean' || persisted.engaged !== killSwitchEngaged) {
+        throw new Error('Persisted kill-switch state is missing or inconsistent.');
+      }
+      if (persisted.engaged) activeKillSwitchReason = persisted.reason;
+      killSwitchStateVerified = true;
+      persistenceAvailable = true;
+      stateError = null;
+      return true;
+    } catch (error) {
+      killSwitchEngaged = true;
+      killSwitchStateVerified = false;
+      persistenceAvailable = false;
+      activeKillSwitchReason = 'risk_state_unavailable';
+      stateError = error.message;
+      persistenceFailureLatched = true;
+      return false;
+    }
+  }
 
   function portfolioValue(method, fallback, args = []) {
     try {
@@ -102,6 +160,8 @@ function createRiskEngine({
       systemMode,
       killSwitch: killSwitchEngaged,
       failClosed: Boolean(failClosed),
+      riskStateVerified: killSwitchStateVerified,
+      persistenceAvailable,
       decidedAt: new Date(now()).toISOString()
     };
   }
@@ -137,17 +197,23 @@ function createRiskEngine({
       return result(intent, checks, { allowed: true, executable: false });
     }
 
-    checks.push(check('kill_switch', !killSwitchEngaged, activeKillSwitchReason));
-
+    // A persisted stop and unverifiable state block new exposure. EXIT reduces exposure and
+    // remains available for existing positions even when the entry gate is blocked.
+    verifyKillSwitchState();
+    const killSwitchAllowsExposure = killSwitchStateVerified && !killSwitchEngaged;
     if (intent === 'EXIT') {
-      const blocked = checks.some((entry) => !entry.passed);
-      return result(intent, checks, { allowed: !blocked, executable: !blocked });
+      checks.push(check('kill_switch', true, killSwitchAllowsExposure
+        ? 'Verified; risk-reducing exit is permitted.'
+        : 'Entry gate blocked; risk-reducing exit remains permitted.'));
+      return result(intent, checks, { allowed: true, executable: true });
     }
+    checks.push(check('kill_switch', killSwitchAllowsExposure, activeKillSwitchReason));
 
     const features = vector?.features || {};
     const size = Number(decision.proposedPositionSizeUsd);
     const entry = Number(decision.proposedEntry);
     const stop = Number(decision.proposedStop);
+    const positionRiskEntry = Number(vector?.trustedEntryPriceUsd ?? entry);
     const openPositions = portfolioValue('openPositions', []);
     const openCount = Array.isArray(openPositions) ? openPositions.length : 0;
     const exposureUsd = Number(portfolioValue('exposureUsd', 0)) || 0;
@@ -156,9 +222,9 @@ function createRiskEngine({
     const debitUsd = Number.isFinite(Number(estimatedDebitUsd))
       ? Number(estimatedDebitUsd)
       : (Number.isFinite(size) ? size : 0);
-    const impliedLossUsd = Number.isFinite(entry) && Number.isFinite(stop) && Number.isFinite(size)
-      && entry > 0 && stop > 0 && stop < entry
-      ? size * ((entry - stop) / entry)
+    const impliedLossUsd = Number.isFinite(positionRiskEntry) && Number.isFinite(stop) && Number.isFinite(size)
+      && positionRiskEntry > 0 && stop > 0 && stop < positionRiskEntry
+      ? size * ((positionRiskEntry - stop) / positionRiskEntry)
       : null;
 
     checks.push(check('stale_market_data', vector ? vector.stale !== true : false, vector?.dataQualityStatus ?? null));
@@ -214,6 +280,14 @@ function createRiskEngine({
       impliedLossUsd !== null && impliedLossUsd <= activeLimits.maxTradeLossUsd,
       impliedLossUsd
     ));
+    const targets = Array.isArray(decision.proposedTargets) ? decision.proposedTargets : [];
+    if (vector?.trustedEntryPriceUsd !== undefined) {
+      checks.push(check(
+        'target_levels',
+        targets.length > 0 && targets.every((target) => Number.isFinite(Number(target)) && Number(target) > positionRiskEntry),
+        targets
+      ));
+    }
     checks.push(check(
       'max_slippage',
       Number.isFinite(slippageBps) && slippageBps <= activeLimits.maxSlippageBps,
@@ -263,23 +337,108 @@ function createRiskEngine({
     return new Date(at).toISOString();
   }
 
-  function setKillSwitch(engaged, { reason = null, actor = 'system', persist = true } = {}) {
-    killSwitchEngaged = Boolean(engaged);
-    activeKillSwitchReason = killSwitchEngaged ? (reason ?? 'engaged') : null;
+  function setKillSwitch(engaged, { reason = null, actor = 'system', source = 'internal', persist = true, recover = false } = {}) {
+    if (typeof engaged !== 'boolean') throw new TypeError('Kill-switch state must be a boolean.');
+    const requestedState = engaged;
+    const requestedReason = requestedState ? (reason ?? (recover ? 'authorized_recovery' : 'engaged')) : null;
     const at = now();
-    if (persist) {
+
+    if (persist && store) {
       try {
-        store?.setKillSwitch({ engaged: killSwitchEngaged, reason: activeKillSwitchReason, actor, at });
+        if ((!killSwitchStateVerified || !persistenceAvailable || persistenceFailureLatched) && !recover) throw new Error('Kill-switch state is unverified; explicit recovery is required.');
+        if (recover && (actor === 'system' || !['operator_api', 'operator_session', 'authorized_recovery'].includes(source))) {
+          throw new Error('Kill-switch recovery requires an explicit authorized actor and source.');
+        }
+        // Ordinary commands cannot clear an existing or unknown stop. Recovery after damaged
+        // state must establish an engaged stop first; the operator can then explicitly release it.
+        if (recover && !requestedState) throw new Error('Authorized recovery may only establish an engaged stop.');
+        if (!recover && !requestedState && !killSwitchEngaged
+          && killSwitchStateVerified && persistenceAvailable && !persistenceFailureLatched
+          && verifyKillSwitchState({ force: true }) && !killSwitchEngaged) {
+          return {
+            ok: true,
+            killSwitch: false,
+            reason: null,
+            actor,
+            source,
+            recovered: false,
+            changed: false,
+            at: new Date(at).toISOString(),
+            persisted: true
+          };
+        }
+        if (!recover && !requestedState && killSwitchEngaged && !killSwitchStateVerified) {
+          throw new Error('Unverified kill-switch state cannot be released.');
+        }
+        if (!recover && !requestedState && !killSwitchEngaged) {
+          throw new Error('A disengaged state cannot be released from an unverified startup state.');
+        }
+        const saved = recover
+          ? store.recoverKillSwitch({ engaged: requestedState, reason: requestedReason, actor, source, at })
+          : store.setKillSwitch({ engaged: requestedState, reason: requestedReason, actor, source, at });
+        if (!saved || saved.persisted === false) throw new Error('Kill-switch state was not durably written.');
+        killSwitchEngaged = requestedState;
+        activeKillSwitchReason = requestedReason;
+        killSwitchStateVerified = true;
+        persistenceAvailable = true;
+        persistenceFailureLatched = false;
+        stateError = null;
+        return {
+          ok: true,
+          killSwitch: killSwitchEngaged,
+          reason: activeKillSwitchReason,
+          actor,
+          source,
+          recovered: Boolean(recover),
+          at: new Date(at).toISOString(),
+          persisted: true
+        };
       } catch (error) {
         stateError = error.message;
+        persistenceFailureLatched = true;
+        killSwitchStateVerified = false;
+        persistenceAvailable = false;
+        killSwitchEngaged = true;
+        activeKillSwitchReason = requestedState ? requestedReason : (activeKillSwitchReason ?? 'risk_state_unavailable');
+        return {
+          ok: false,
+          persisted: false,
+          error: 'kill_switch_persistence_failed',
+          message: 'The kill-switch state could not be persisted; the safety block remains engaged.',
+          detail: error.message,
+          killSwitch: true,
+          reason: activeKillSwitchReason,
+          actor,
+          at: new Date(at).toISOString()
+        };
       }
     }
+
+    // Without a successful durable write (or when the caller explicitly disables persistence),
+    // engaging may only add a conservative in-memory block. Releasing an existing or uncertain
+    // block is never allowed, and every unpersisted request reports failure.
+    stateError = store ? 'Kill-switch persistence was not requested.' : 'Persistent risk state is unavailable.';
+    persistenceFailureLatched = true;
+    killSwitchStateVerified = false;
+    persistenceAvailable = false;
+    if (requestedState) {
+      killSwitchEngaged = true;
+      activeKillSwitchReason = requestedReason;
+    }
+    if (!requestedState && killSwitchEngaged) {
+      activeKillSwitchReason = activeKillSwitchReason ?? 'risk_state_unavailable';
+    }
     return {
+      ok: false,
+      persisted: false,
+      error: store ? 'kill_switch_persistence_required' : 'kill_switch_persistence_unavailable',
+      message: requestedState
+        ? 'The switch is engaged in this process but could not be durably persisted.'
+        : 'The release was not durably persisted; the safety block remains engaged.',
       killSwitch: killSwitchEngaged,
       reason: activeKillSwitchReason,
       actor,
-      at: new Date(at).toISOString(),
-      persisted: Boolean(store)
+      at: new Date(at).toISOString()
     };
   }
 
@@ -299,6 +458,10 @@ function createRiskEngine({
       lastLossAt: lastLossAt === null ? null : new Date(lastLossAt).toISOString(),
       trackedSignals: recentSignals.size,
       persisted: Boolean(store),
+      // Status/readiness performs the bounded, side-effect-free-of-audit SQLite durability probe;
+      // it must not report healthy persistence based on a state row read alone.
+      stateVerified: verifyKillSwitchState(),
+      persistenceAvailable: persistenceAvailable && !persistenceFailureLatched,
       stateError
     })
   };

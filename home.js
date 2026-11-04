@@ -1,6 +1,6 @@
 /* ============================================================
    TRAVIS SCOTT — HOME page behavior (home.js)
-   Depends on: mock-data.js, api-client.js
+   Depends on: api-client.js
 
    The ON/OFF control displays the operational state owned by the
    TRYN backend. It is never a local boolean: the button shows what
@@ -15,14 +15,13 @@
    empty result, an unreadable backend and a malformed response are
    three different states and are displayed as such.
 
-   The metric tiles still render mock data (account figures are
-   connected in a later component) and follow the confirmed state.
+   Dashboard figures and recent activity use the existing persisted PAPER API surfaces. Values
+   that the backend does not provide (daily P&L and win rate) remain explicitly unavailable.
 ============================================================ */
 
 (function () {
   'use strict';
 
-  const data = window.TS_MOCK.home;
   const api = window.TS_API;
 
   const powerBtn = document.getElementById('powerBtn');
@@ -62,6 +61,7 @@
   let signals = api ? api.initialSignalsState() : null;
   // The raw mode the backend confirmed, used to say whether new signals can be generated at all.
   let operationalMode = null;
+  let accountView = api ? { phase: 'loading', account: null, positions: null, activity: null, message: null } : null;
 
   function isOn() {
     return Boolean(state && state.confirmedMode === 'ON');
@@ -69,6 +69,15 @@
 
   function isBusy() {
     return Boolean(state && (state.phase === 'saving' || state.phase === 'loading'));
+  }
+
+  function isAuthoritativeModeResponse(data, expectedMode = null) {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+    if (data.available !== true || data.verified !== true || data.persisted !== true
+      || data.liveTradingEnabled !== false || data.paperTradingOnly !== true
+      || (data.mode !== 'ON' && data.mode !== 'OFF')
+      || data.operational !== (data.mode === 'ON')) return false;
+    return expectedMode === null || data.mode === expectedMode;
   }
 
   function noteText() {
@@ -86,31 +95,31 @@
 
   function render() {
     const on = isOn();
+    const confirmed = Boolean(state && (state.phase === 'idle' || state.phase === 'error' || state.phase === 'unauthorized')
+      && (state.confirmedMode === 'ON' || state.confirmedMode === 'OFF'));
 
-    powerBtn.textContent = on ? 'ON' : 'OFF';
+    powerBtn.textContent = confirmed || (state && state.phase === 'saving')
+      ? (on ? 'ON' : 'OFF') : '—';
     powerBtn.classList.toggle('is-on', on);
     powerBtn.setAttribute('aria-pressed', String(on));
     powerBtn.setAttribute('aria-busy', String(Boolean(state && state.phase === 'saving')));
     powerBtn.disabled = isBusy();
     powerBtn.setAttribute('aria-label', isBusy()
       ? 'Saving the system state'
-      : (on ? 'System is on — press to turn off' : 'System is off — press to turn on'));
+      : (!confirmed ? 'System state unavailable — request PAPER ON'
+        : (on ? 'System is on — press to turn off' : 'System is off — press to turn on')));
 
     statusDot.classList.toggle('is-on', on);
-    statusText.textContent = on ? 'ONLINE' : 'OFFLINE';
+    statusText.textContent = confirmed
+      ? (state.phase === 'idle' ? (on ? 'OPERATIONAL · PAPER' : 'OFFLINE') : 'LAST CONFIRMED · ' + state.confirmedMode)
+      : (state && state.phase === 'saving' && state.confirmedMode
+        ? 'LAST CONFIRMED · ' + state.confirmedMode : 'STATE UNVERIFIED');
+
+    renderAccount();
 
     powerNote.textContent = noteText();
     powerNote.classList.toggle('is-error', Boolean(state && (state.phase === 'error' || state.phase === 'unauthorized')));
     powerAuthForm.hidden = !(state && state.needsAuth);
-
-    // Mock figures follow the confirmed backend state only.
-    const mock = on ? data.on : data.off;
-    metricBalance.textContent = mock.balance;
-    metricPnl.textContent = mock.pnl;
-    metricPositions.textContent = mock.positions;
-    metricWinRate.textContent = mock.winRate;
-    activityMessage.textContent = mock.activityMessage;
-    activityTimestamp.textContent = mock.activityTimestamp;
 
     renderSignals();
   }
@@ -120,27 +129,131 @@
     render();
   }
 
+  function renderAccount() {
+    if (!accountView) {
+      metricBalance.textContent = 'UNAVAILABLE';
+      metricBalance.classList.add('is-neutral');
+      metricPnl.textContent = 'UNAVAILABLE';
+      metricPnl.classList.remove('is-positive', 'is-negative');
+      metricPnl.classList.add('is-neutral');
+      metricPositions.textContent = 'UNAVAILABLE';
+      metricWinRate.textContent = 'UNAVAILABLE';
+      activityMessage.textContent = 'PAPER ACCOUNT AND ACTIVITY UNAVAILABLE — API CLIENT DID NOT LOAD';
+      activityTimestamp.textContent = '—';
+      return;
+    }
+    if (accountView.phase === 'loading') {
+      metricBalance.textContent = 'LOADING…';
+      metricBalance.classList.add('is-neutral');
+      metricPnl.textContent = 'UNAVAILABLE';
+      metricPnl.classList.remove('is-positive', 'is-negative');
+      metricPnl.classList.add('is-neutral');
+      metricPositions.textContent = 'LOADING…';
+      metricWinRate.textContent = 'UNAVAILABLE';
+      activityMessage.textContent = 'LOADING PERSISTED PAPER ACTIVITY…';
+      activityTimestamp.textContent = '—';
+      return;
+    }
+    if (accountView.phase === 'error') {
+      metricBalance.textContent = 'UNAVAILABLE';
+      metricBalance.classList.add('is-neutral');
+      metricPnl.textContent = 'UNAVAILABLE';
+      metricPnl.classList.remove('is-positive', 'is-negative');
+      metricPnl.classList.add('is-neutral');
+      metricPositions.textContent = 'UNAVAILABLE';
+      metricWinRate.textContent = 'UNAVAILABLE';
+      activityMessage.textContent = accountView.message || 'PAPER ACCOUNT AND ACTIVITY UNAVAILABLE';
+      activityTimestamp.textContent = '—';
+      return;
+    }
+
+    const account = accountView.account;
+    const open = accountView.positions.openPositions;
+    const entries = accountView.activity.entries;
+    metricBalance.textContent = Number.isFinite(account?.cashUsd) ? api.formatUsd(account.cashUsd) + ' · PAPER' : 'UNAVAILABLE';
+    metricBalance.classList.add('is-neutral');
+    metricPnl.classList.remove('is-positive', 'is-negative', 'is-neutral');
+    const realizedPnl = account?.realizedPnlUsd;
+    const formattedPnl = Number.isFinite(realizedPnl) ? api.formatUsd(realizedPnl) : null;
+    metricPnl.textContent = formattedPnl ? (realizedPnl > 0 ? '+' : '') + formattedPnl + ' · REALIZED' : 'UNAVAILABLE';
+    metricPnl.classList.toggle('is-positive', Number.isFinite(realizedPnl) && realizedPnl > 0);
+    metricPnl.classList.toggle('is-negative', Number.isFinite(realizedPnl) && realizedPnl < 0);
+    metricPnl.classList.toggle('is-neutral', !Number.isFinite(realizedPnl) || realizedPnl === 0);
+    metricPositions.textContent = String(open.filter((position) => position && position.status === 'open').length);
+    metricWinRate.textContent = 'UNAVAILABLE';
+    if (entries.length) {
+      const latest = entries[0];
+      activityMessage.textContent = latest.summary || String(latest.stage || 'PAPER EVENT').toUpperCase();
+      activityTimestamp.textContent = api.formatRecordedAt(latest.createdAt) || 'RECORDED TIME UNAVAILABLE';
+    } else {
+      activityMessage.textContent = 'NO PERSISTED PAPER ACTIVITY';
+      activityTimestamp.textContent = '—';
+    }
+  }
+
+  async function loadAccount() {
+    accountView = { phase: 'loading', account: null, positions: null, activity: null, message: null };
+    renderAccount();
+    const results = await Promise.all([
+      api.getIntelligenceStatus(),
+      api.getPaperPositions(),
+      api.getPaperJournal()
+    ]);
+    if (results.some((result) => !result.ok)) {
+      const failure = results.find((result) => !result.ok);
+      accountView = {
+        phase: 'error', account: null, positions: null, activity: null,
+        message: failure.error?.message || 'PAPER ACCOUNT AND ACTIVITY COULD NOT BE READ'
+      };
+      renderAccount();
+      return;
+    }
+    const status = results[0].data;
+    const positions = results[1].data;
+    const activity = results[2].data;
+    const account = status && status.account;
+    if (!account || account.simulated !== true || !Array.isArray(positions?.openPositions)
+      || positions.simulated !== true || !Array.isArray(activity?.entries) || activity.simulated !== true) {
+      accountView = { phase: 'error', account: null, positions: null, activity: null, message: 'THE BACKEND RETURNED AN UNREADABLE PAPER ACCOUNT RESPONSE' };
+    } else {
+      accountView = { phase: 'idle', account, positions, activity, message: null };
+    }
+    renderAccount();
+  }
+
   async function loadMode() {
     dispatch({ type: 'LOAD_START' });
     const result = await api.getSystemMode();
-    // The generation note follows the mode the server actually reported, never a local guess.
-    operationalMode = result.ok && result.data && typeof result.data.mode === 'string' ? result.data.mode : null;
     if (!result.ok) {
+      operationalMode = null;
       dispatch({ type: 'LOAD_FAILED', message: failureMessage(result), needsAuth: api.isAuthError(result) });
       return;
     }
-    dispatch({ type: 'LOAD_OK', mode: result.data ? result.data.mode : null });
+    const mode = result.data && result.data.mode;
+    if (!isAuthoritativeModeResponse(result.data)) {
+      operationalMode = null;
+      dispatch({ type: 'LOAD_FAILED', message: 'THE BACKEND RETURNED AN UNVERIFIED SYSTEM STATE.', needsAuth: false });
+      return;
+    }
+    operationalMode = mode;
+    dispatch({ type: 'LOAD_OK', mode });
   }
 
   async function toggle() {
     if (isBusy()) return;
+    if (!state || (state.confirmedMode !== 'ON' && state.confirmedMode !== 'OFF')) return;
     const target = isOn() ? 'OFF' : 'ON';
     dispatch({ type: 'TOGGLE_REQUESTED', target });
     const result = await api.setSystemMode(target);
     if (result.ok) {
-      // The displayed state comes from the server's answer, not from the click.
-      operationalMode = result.data && typeof result.data.mode === 'string' ? result.data.mode : target;
-      dispatch({ type: 'SAVE_OK', mode: result.data ? result.data.mode : target });
+      // The displayed state comes from a valid server answer, not from the click.
+      const mode = result.data && result.data.mode;
+      if (!isAuthoritativeModeResponse(result.data, target)) {
+        dispatch({ type: 'SAVE_FAILED', message: 'THE BACKEND RETURNED AN UNVERIFIED OR INCONSISTENT SYSTEM STATE.', needsAuth: false });
+        return;
+      }
+      operationalMode = mode;
+      dispatch({ type: 'SAVE_OK', mode });
       return;
     }
     const needsAuth = api.isAuthError(result);
@@ -187,7 +300,9 @@
 
     // The recorded classification is shown as recorded; an absent one is never filled in.
     const badge = el('span', 'signal-class', row.classification || 'NO DECISION');
-    badge.classList.add(row.classification ? 'is-' + row.classification.toLowerCase() : 'is-unknown');
+    const classification = typeof row.classification === 'string' ? row.classification.toLowerCase() : '';
+    badge.classList.add(classification === 'buy' || classification === 'sell' ? 'is-' + classification
+      : (row.classification ? 'is-' + classification : 'is-unknown'));
     head.appendChild(badge);
     card.appendChild(head);
 
@@ -294,6 +409,8 @@
     powerNote.textContent = 'CONTROL CLIENT UNAVAILABLE';
     powerNote.classList.add('is-error');
     if (signalsRefresh) signalsRefresh.disabled = true;
+    accountView = null;
+    renderAccount();
     return;
   }
 
@@ -325,4 +442,5 @@
   render();
   loadMode();
   loadSignals();
+  loadAccount();
 })();

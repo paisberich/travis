@@ -142,7 +142,7 @@ async function withBackend(run) {
         return { status: 'ok', scannedAt: new Date().toISOString(), candidates: [], rejected: [], warnings: [] };
       },
       getLatestScan: () => null,
-      providers: { helius: { enabled: false } },
+      providers: { dexScreener: {}, helius: { enabled: false } },
       snapshots: { getRecentForToken: () => [] }
     };
 
@@ -196,7 +196,9 @@ const PROTECTED_ROUTES = [
   { surface: 'wallet', url: '/api/telegram/miniapp/wallet', check: (b) => b.wallet.available === true && b.simulated === true },
   { surface: 'settings', url: '/api/telegram/miniapp/intelligence/status', check: (b) => b.killSwitch === false && b.liveTradingEnabled === false },
   { surface: 'settings', url: '/api/telegram/miniapp/version', check: (b) => b.name === 'TRYN' && b.phase === 3 },
-  { surface: 'settings', url: '/api/telegram/miniapp/market/status', check: (b) => b.status === 'available' && b.liveTradingEnabled === false }
+  { surface: 'settings', url: '/api/telegram/miniapp/market/status', check: (b) => b.status === 'configured'
+    && b.providers.dexscreener === true && b.verification.dexscreener === 'unverified'
+    && b.liveTradingEnabled === false }
 ];
 
 // ---------------------------------------------------------------------------
@@ -356,14 +358,14 @@ test('a modified, uppercased or concatenated token cannot stand in for a valid o
 test('authentication runs before any protected handler returns data', async () => {
   await withBackend(async ({ app, sessions, counters }) => {
     const { token } = issueSession(sessions);
-    const tampered = 'a' + token.slice(1);
+    const tampered = (token[0] === 'a' ? 'b' : 'a') + token.slice(1);
 
     for (const route of PROTECTED_ROUTES) {
       for (const header of [undefined, bearer(tampered)]) {
         const req = request(app).get(route.url);
         if (header) req.set(header);
         const res = await req;
-        assert.equal(res.status, 401);
+        assert.equal(res.status, 401, `${route.url} must reject ${header ? 'a tampered session' : 'a missing session'}`);
         // The body is exactly the refusal: no partial payload, no fixture data, no route detail.
         assert.deepEqual(res.body, REFUSAL);
         assert.ok(!JSON.stringify(res.body).includes(MARKER), `${route.url} leaked handler data`);

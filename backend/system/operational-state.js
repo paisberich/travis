@@ -86,6 +86,10 @@ function createOperationalStateStore({ db, now = Date.now } = {}) {
     SELECT id, previous_mode AS previousMode, mode, actor, source, reason, created_at AS createdAt
     FROM operational_state_events ORDER BY id DESC LIMIT ?
   `);
+  const selectModeAudit = db.prepare(`
+    SELECT previous_mode AS previousMode, mode, actor, source, reason, created_at AS createdAt
+    FROM operational_state_events WHERE id = ?
+  `);
 
   function readState() {
     let row;
@@ -203,6 +207,13 @@ function createOperationalStateStore({ db, now = Date.now } = {}) {
     });
 
     const auditId = write();
+    const committed = readState();
+    const audit = selectModeAudit.get(auditId);
+    if (!committed.verified || committed.mode !== normalized || committed.updatedAt !== updatedAt
+      || !audit || audit.mode !== normalized || audit.previousMode !== previous.mode
+      || audit.actor !== actor || audit.source !== source || audit.createdAt !== updatedAt) {
+      throw new Error('The operational mode change could not be verified after commit.');
+    }
     return {
       previousMode: previous.mode,
       mode: normalized,

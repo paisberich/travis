@@ -15,6 +15,8 @@ const os = require('node:os');
 const path = require('node:path');
 const net = require('node:net');
 const { spawn } = require('node:child_process');
+const { EventEmitter } = require('node:events');
+const request = require('supertest');
 
 const {
   startServer,
@@ -25,6 +27,10 @@ const {
 } = require('../backend/index');
 const { createConfig } = require('../backend/config');
 const { createTelegramGateway } = require('../backend/telegram/gateway');
+const { initializeDatabase } = require('../backend/db');
+const { createApp } = require('../backend/app');
+const { createOperationalStateStore } = require('../backend/system/operational-state');
+const { createIntelligencePipeline } = require('../backend/intelligence');
 
 const ROOT = path.resolve(__dirname, '..');
 
@@ -43,6 +49,85 @@ function captureLogger() {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const flush = async () => { await new Promise((resolve) => setImmediate(resolve)); };
+
+// ---------------------------------------------------------------------------
+// Liveness and readiness: required dependencies versus optional capabilities
+// ---------------------------------------------------------------------------
+
+test('liveness stays healthy with optional subsystems disabled while readiness fails closed', async () => {
+  const config = createConfig({ NODE_ENV: 'test', TRYN_SYSTEM_MODE: 'PAPER', TRYN_LOG_LEVEL: 'error' });
+  const app = createApp(config);
+  const health = await request(app).get('/api/health');
+  const readiness = await request(app).get('/api/ready');
+  assert.equal(health.status, 200);
+  assert.equal(health.body.liveness, 'alive');
+  assert.equal(health.body.status, 'ok');
+  assert.equal(readiness.status, 503);
+  assert.equal(readiness.body.ready, false);
+  assert.deepEqual(readiness.body.checks, {
+    database: false, intelligence: false, operationalState: false, riskState: false
+  });
+  assert.equal(readiness.body.optional.telegram.status, 'unconfigured');
+  assert.equal(readiness.body.optional.telegram.connectivity, 'unverified');
+});
+
+test('readiness requires verified initialized state but optional integrations stay explicitly unverified', async () => {
+  const db = await initializeDatabase(':memory:');
+  try {
+    const config = createConfig({ NODE_ENV: 'test', TRYN_SYSTEM_MODE: 'PAPER', TRYN_LOG_LEVEL: 'error' });
+    const operationalState = createOperationalStateStore({ db });
+    const marketIntelligence = { async scan() { return { status: 'unavailable', candidates: [] }; }, getLatestScan() { return null; } };
+    const intelligencePipeline = createIntelligencePipeline({ config, db, marketIntelligence, operationalState });
+    const app = createApp({
+      ...config, db, operationalState, intelligencePipeline,
+      marketProviderHealth: { status: 'configured', connectivity: 'unverified' },
+      telegramHealth: { status: 'disabled', polling: false, connectivity: 'unverified' }
+    });
+    app.locals.marketProviderHealth = { status: 'configured', connectivity: 'unverified' };
+    app.locals.telegramHealth = { status: 'disabled', polling: false, connectivity: 'unverified' };
+
+    const response = await request(app).get('/api/ready');
+    assert.equal(response.status, 200);
+    assert.equal(response.body.ready, true);
+    assert.deepEqual(response.body.checks, {
+      database: true, intelligence: true, operationalState: true, riskState: true
+    });
+    assert.equal(response.body.optional.marketProvider.connectivity, 'unverified');
+    assert.equal(response.body.optional.telegram.status, 'disabled');
+    assert.equal(response.body.optional.telegram.polling, false);
+    assert.equal(response.body.optional.telegram.connectivity, 'unverified');
+
+    const degradedApp = createApp({
+      ...config, db,
+      operationalState: { status: () => ({ available: false, verified: false }) },
+      intelligencePipeline: { getStatus: () => ({
+        liveTradingEnabled: false, paperTradingOnly: true, account: { simulated: true },
+        riskState: { stateVerified: false, persistenceAvailable: false }
+      }) }
+    });
+    const degraded = await request(degradedApp).get('/api/ready');
+    assert.equal(degraded.status, 503);
+    assert.equal(degraded.body.checks.operationalState, false);
+    assert.equal(degraded.body.checks.riskState, false);
+  } finally {
+    db.close();
+  }
+});
+
+test('configured integrations are not surfaced as connected without verified connectivity', async () => {
+  const config = createConfig({ NODE_ENV: 'test', TRYN_SYSTEM_MODE: 'PAPER', TRYN_LOG_LEVEL: 'error' });
+  const app = createApp({ ...config, marketProviderHealth: { status: 'configured', connectivity: 'unverified' }, telegramHealth: { status: 'configured', polling: true, connectivity: 'unverified' } });
+  app.locals.marketProviderHealth = { status: 'configured', connectivity: 'unverified' };
+  app.locals.telegramHealth = { status: 'configured', polling: true, connectivity: 'unverified' };
+  const status = await request(app).get('/api/status');
+  const ready = await request(app).get('/api/ready');
+  assert.equal(status.body.telegram.status, 'configured');
+  assert.equal(status.body.telegram.connectivity, 'unverified');
+  assert.equal(status.body.marketProvider.status, 'configured');
+  assert.equal(status.body.marketProvider.connectivity, 'unverified');
+  assert.equal(ready.body.optional.telegram.status, 'configured');
+  assert.equal(ready.body.optional.marketProvider.connectivity, 'unverified');
+});
 
 // ---------------------------------------------------------------------------
 // Shutdown controller: ordering, idempotency, timeout, failure (in-process)
@@ -75,6 +160,49 @@ test('shutdown stops telegram polling, then the HTTP listener, then SQLite — i
     'server.close:done',
     'db.close'
   ]);
+});
+
+test('a listen bind error uses the server error event, cleans initialized resources, and exits nonzero', async () => {
+  const events = [];
+  const server = new EventEmitter();
+  server.listening = false;
+  server.close = (callback) => { events.push('server.close'); callback(); };
+  const scheduler = { enabled: false, stop: () => { events.push('scheduler.stop'); return Promise.resolve(); }, start: () => ({ started: false, reason: 'disabled' }) };
+  const telegram = { status: { status: 'disabled', polling: false, connectivity: 'unverified' }, startPolling: () => ({ ok: false, reason: 'driver_off' }), stopPolling: () => { events.push('telegram.stop'); return Promise.resolve(); } };
+  const logger = captureLogger();
+  const exits = [];
+  const config = createConfig({ NODE_ENV: 'test', TRYN_SYSTEM_MODE: 'PAPER', TRYN_LOG_LEVEL: 'error', DATABASE_URL: ':memory:' });
+  const app = await startServer({
+    config,
+    logger,
+    processTarget: new EventEmitter(),
+    exit: (code) => exits.push(code),
+    schedulerFactory: () => scheduler,
+    telegramFactory: () => telegram,
+    serverFactory: () => server
+  });
+  assert.ok(app.locals.db.open, 'database remains open while the server is being initialized');
+  server.emit('error', Object.assign(new Error('address already in use'), { code: 'EADDRINUSE' }));
+  for (let i = 0; i < 8; i += 1) await flush();
+  assert.deepEqual(exits, [1]);
+  assert.deepEqual(events, ['scheduler.stop', 'telegram.stop']);
+  assert.equal(app.locals.db.open, false, 'SQLite closes only after the initialized background resources stop');
+  assert.ok(logger.errors.some((line) => line.includes('failed to listen')));
+});
+
+test('startup construction failure drains initialized scheduler resources and closes SQLite', async () => {
+  const events = [];
+  const config = createConfig({ NODE_ENV: 'test', TRYN_SYSTEM_MODE: 'PAPER', TRYN_LOG_LEVEL: 'error', DATABASE_URL: ':memory:' });
+  const scheduler = { enabled: false, start: () => ({ started: false, reason: 'disabled' }), stop: () => { events.push('scheduler.stop'); return Promise.resolve(); } };
+  await assert.rejects(startServer({
+    config,
+    logger: silentLogger,
+    processTarget: new EventEmitter(),
+    schedulerFactory: () => scheduler,
+    telegramFactory: () => { throw new Error('synthetic telegram construction failure'); },
+    serverFactory: () => { throw new Error('server must not be constructed'); }
+  }), /synthetic telegram construction failure/);
+  assert.deepEqual(events, ['scheduler.stop']);
 });
 
 test('repeated shutdown requests never run the cleanup twice concurrently', async () => {
@@ -233,14 +361,20 @@ test('the shutdown controller stops a running Telegram polling heartbeat', async
       telegram: { driver: 'polling', operatorChatIds: [FAKE_CHAT_ID] },
       secrets: { telegramBotToken: FAKE_BOT_TOKEN }
     },
-    // Injected transport: nothing ever reaches Telegram; any call would only be counted.
-    fetchImpl: async () => {
+    offsetStore: { get: () => 0, set: (offset) => ({ ok: true, offset }) },
+    // Fake API confirms an empty queue and then waits for clean shutdown.
+    fetchImpl: async (_url, init) => {
       fetchCalls += 1;
-      return { ok: false, status: 599, json: async () => ({}) };
+      if (fetchCalls === 1) return { ok: true, status: 200, json: async () => ({ ok: true, result: [] }) };
+      return new Promise((_resolve, reject) => init.signal.addEventListener('abort', () => {
+        const error = new Error('aborted');
+        error.name = 'AbortError';
+        reject(error);
+      }, { once: true }));
     }
   });
 
-  assert.equal(gateway.startPolling().ok, true);
+  assert.equal((await gateway.startPolling()).ok, true);
   assert.equal(gateway.isPolling(), true);
 
   const controller = createShutdownController({ telegram: gateway, logger: silentLogger });
@@ -250,9 +384,9 @@ test('the shutdown controller stops a running Telegram polling heartbeat', async
   assert.equal(gateway.isPolling(), false, 'gateway heartbeat interval cleared');
   assert.equal(gateway.bot.isPolling(), false, 'bot polling flag cleared');
 
-  // One full heartbeat period (1s) with no further transport work.
+  // The long-poll loop makes one immediate request, then shutdown aborts it and prevents retries.
   await sleep(1_100);
-  assert.equal(fetchCalls, 0, 'no poll cycle ran after shutdown');
+  assert.equal(fetchCalls, 2, 'boundary request and one long poll ran; shutdown prevented additional polls');
 });
 
 // ---------------------------------------------------------------------------
@@ -389,6 +523,16 @@ test('SIGTERM shuts the real server down gracefully with exit code 0 and logs no
     const body = await response.json();
     assert.equal(body.status, 'ok');
     assert.equal(body.liveTradingEnabled, false);
+    const readiness = await fetch(`http://127.0.0.1:${port}/api/ready`);
+    const readinessBody = await readiness.json();
+    assert.equal(readiness.status, 200);
+    assert.equal(readinessBody.ready, true);
+    assert.deepEqual(readinessBody.checks, {
+      database: true, intelligence: true, operationalState: true, riskState: true
+    });
+    assert.equal(readinessBody.optional.telegram.status, 'disabled');
+    assert.equal(readinessBody.optional.telegram.connectivity, 'unverified');
+    assert.equal(readinessBody.optional.marketProvider.connectivity, 'unverified');
 
     // Explicit binding and config-resolved port appear in the startup log.
     assert.match(proc.getStdout(), new RegExp(`TRYN running on http://0\\.0\\.0\\.0:${port}\\b`));
@@ -516,7 +660,8 @@ test('the database and its migrations survive a controlled restart', async () =>
     const reader = new Database(databasePath, { readonly: true });
     const applied = reader.prepare('SELECT id FROM schema_migrations ORDER BY id').all().map((row) => row.id);
     reader.close();
-    assert.equal(applied.length, 7, 'all seven migrations are recorded exactly once');
+    assert.equal(applied.length, 11, 'all eleven migration records are recorded exactly once');
+    assert.equal(applied.at(-1), '0011-phase8-scan-lifecycle');
 
     // Second run over the same file: migrations re-run as no-ops and the service comes back.
     const portTwo = await freePort();

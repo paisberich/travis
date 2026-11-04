@@ -9,6 +9,9 @@ const { createSessionManager } = require('./auth/sessions');
 const { createWalletReader } = require('./wallet/view');
 const { createTelegramGateway } = require('./telegram/gateway');
 const { createAutonomyScheduler } = require('./system/autonomy-scheduler');
+const { createAutonomyStateStore } = require('./system/autonomy-state');
+const { createSchedulerJobStore } = require('./system/scheduler-job-store');
+const { createTelegramUpdateOffsetStore } = require('./telegram/update-offset-store');
 
 /**
  * The single bind address, stated explicitly so no platform default is involved: the service
@@ -27,6 +30,11 @@ const SHUTDOWN_TIMEOUT_MS = 10_000;
  * event loop drains; it only forces termination when something else keeps the loop alive.
  */
 const SHUTDOWN_EXIT_GRACE_MS = 3_000;
+
+// A shared injected handle must never be closed by a second application instance that did not
+// acquire its ownership. Normal initializeDatabase calls return distinct handles, but embedders
+// may deliberately supply an already-owned connection.
+const activeDatabaseHandles = new WeakSet();
 
 /**
  * Idempotent, bounded, ordered shutdown.
@@ -186,6 +194,7 @@ function createShutdownController({
       try {
         if (db && typeof db.close === 'function') {
           db.close();
+          activeDatabaseHandles.delete(db);
           log.info('shutdown: SQLite connection closed');
         }
       } catch (error) {
@@ -257,20 +266,69 @@ function installSignalHandlers({
         scheduleExit(1);
       });
   };
-  processTarget.on('SIGTERM', () => handle('SIGTERM'));
-  processTarget.on('SIGINT', () => handle('SIGINT'));
+  const onSigterm = () => handle('SIGTERM');
+  const onSigint = () => handle('SIGINT');
+  processTarget.on('SIGTERM', onSigterm);
+  processTarget.on('SIGINT', onSigint);
+  handle.remove = () => {
+    processTarget.removeListener?.('SIGTERM', onSigterm);
+    processTarget.removeListener?.('SIGINT', onSigint);
+  };
   return handle;
 }
 
-async function startServer() {
-  const config = createConfig();
-  const logger = createLogger(config.logLevel);
-  const db = await initializeDatabase(config.databaseUrl);
-
-  // Persisted operational state and the operator session store are created here, so every HTTP
-  // route and the pipeline share the same authoritative state.
-  const operationalState = createOperationalStateStore({ db });
-  const sessionManager = createSessionManager({
+async function startServer({
+  config: suppliedConfig = null,
+  logger: suppliedLogger = null,
+  databaseInitializer = initializeDatabase,
+  appFactory = createApp,
+  serverFactory = null,
+  schedulerFactory = createAutonomyScheduler,
+  telegramFactory = createTelegramGateway,
+  processTarget = process,
+  exit = (code) => process.exit(code)
+} = {}) {
+  const config = suppliedConfig || createConfig({}, { loadCredentialFile: true });
+  const logger = suppliedLogger || createLogger(config.logLevel);
+  if (!config.control?.enabled && config.control?.configurationError && typeof logger.warn === 'function') {
+    logger.warn({ reason: config.control.configurationError }, 'operator control credential unavailable; protected routes remain disabled');
+  }
+  let db = null;
+  let ownsDatabaseHandle = true;
+  let operationalState = null;
+  let sessionManager = null;
+  let marketIntelligence = null;
+  let intelligencePipeline = null;
+  let app = null;
+  let autonomyScheduler = null;
+  let telegram = null;
+  let server = null;
+  let shutdown = null;
+  let signalHandlersInstalled = null;
+  try {
+  // Initialization happens inside the same startup guard as the dependent resources. The
+  // initializer closes handles it opened on migration failure; db is assigned only on success.
+  db = await databaseInitializer(config.databaseUrl);
+  if (activeDatabaseHandles.has(db)) {
+    ownsDatabaseHandle = false;
+    throw new Error('Database handle is already owned by another running application instance.');
+  }
+  // Persisted operational state and the operator session store are initialized inside the
+  // guarded startup block so a partial failure still closes SQLite.
+  operationalState = createOperationalStateStore({ db });
+  // Restart safety: activity never resumes automatically. A persisted ON is downgraded to a
+  // verified OFF with an audit row before any component can read it, so an operator must enable
+  // the system again explicitly after every process start. The kill switch and the autonomy pause
+  // remain independent and keep their own persisted state.
+  const restoredOperationalState = operationalState.get();
+  if (restoredOperationalState.verified && restoredOperationalState.mode === 'ON') {
+    operationalState.set('OFF', {
+      actor: 'system',
+      source: 'startup',
+      reason: 'restart_reset'
+    });
+  }
+  sessionManager = createSessionManager({
     db,
     operatorToken: config.control.token,
     ttlMs: config.auth.sessionTtlMs,
@@ -279,9 +337,9 @@ async function startServer() {
   });
   sessionManager.pruneExpired();
 
-  const marketIntelligence = createMarketIntelligence({ config, db });
-  const intelligencePipeline = createIntelligencePipeline({ config, db, marketIntelligence, operationalState });
-  const app = createApp({
+  marketIntelligence = createMarketIntelligence({ config, db });
+  intelligencePipeline = createIntelligencePipeline({ config, db, marketIntelligence, operationalState });
+  app = appFactory({
     ...config,
     db,
     marketIntelligence,
@@ -294,52 +352,103 @@ async function startServer() {
   app.locals.db = db;
   app.locals.logger = logger;
 
-  // Read-only Telegram support: enabled only when the operator explicitly sets
-  // TRYN_TELEGRAM_DRIVER=polling AND a token AND an operator chat-id allowlist exist. Gated
-  // separately from every control path, and independently tested (tests/phase5-telegram-*.js).
-  const telegram = createTelegramGateway({
-    appConfig: config,
-    operationalState,
-    intelligencePipeline,
-    walletReader: app.locals.walletReader
-  });
-  app.locals.telegram = telegram;
-  const telegramStart = telegram.startPolling();
-
-  const autonomyScheduler = createAutonomyScheduler({
+  // Telegram remains explicit opt-in (polling driver + token + allowlist); its controls
+  // route through the same persisted operational state, autonomy scheduler and risk engine.
+  const autonomyState = createAutonomyStateStore({ db });
+  const schedulerJobStore = createSchedulerJobStore({ db });
+  autonomyScheduler = schedulerFactory({
     config,
     marketIntelligence,
     intelligencePipeline,
     operationalState,
+    autonomyPaused: autonomyState.get().paused,
+    safetyState: () => intelligencePipeline.getStatus().riskState,
     evaluateGuard: app.locals.evaluateGuard,
+    jobStore: schedulerJobStore,
     logger
   });
   app.locals.autonomyScheduler = autonomyScheduler;
+  telegram = telegramFactory({
+    appConfig: config,
+    operationalState,
+    intelligencePipeline,
+    walletReader: app.locals.walletReader,
+    scheduler: autonomyScheduler,
+    autonomyState,
+    logger,
+    offsetStore: createTelegramUpdateOffsetStore({ db })
+  });
+  app.locals.telegram = telegram;
+  const autonomyStateNow = autonomyState.get();
+  app.locals.marketProviderHealth = {
+    status: marketIntelligence?.providers?.dexScreener ? 'configured' : 'not-configured',
+    connectivity: 'unverified',
+    providers: {
+      dexscreener: { configured: Boolean(marketIntelligence?.providers?.dexScreener), connectivity: 'unverified' },
+      helius: { configured: Boolean(marketIntelligence?.providers?.helius?.enabled), connectivity: 'unverified' }
+    }
+  };
+  app.locals.telegramHealth = telegram.status || { status: 'unverified', polling: false, connectivity: 'unverified' };
+  app.locals.autonomy = {
+    enabled: autonomyScheduler.enabled === true,
+    running: false,
+    paused: autonomyStateNow.paused === true,
+    recoveryVerified: autonomyScheduler.isRecoveryVerified !== false,
+    persistenceAvailable: autonomyScheduler.isPersistenceAvailable,
+    recentJobs: autonomyScheduler.recentJobs || [],
+    status: autonomyScheduler.enabled === true ? 'not_started' : 'disabled'
+  };
 
   // The server handle is retained (and bound explicitly) so shutdown closes this exact
   // listener instead of relying on an event the Express app itself never emits.
-  const server = app.listen(config.apiPort, BIND_HOST, (error) => {
-    if (error) {
-      // A failed bind must not leave scheduler or Telegram timers running while the process exits.
-      try {
-        autonomyScheduler.stop();
-      } catch {
-        // Nothing further to release; the nonzero exit below is what matters.
-      }
-      try {
-        telegram.stopPolling();
-      } catch {
-        // Nothing further to release; the nonzero exit below is what matters.
-      }
-      logger.error(`TRYN failed to listen on http://${BIND_HOST}:${config.apiPort}: ${error.message}`);
-      process.exit(1);
-      return;
+  const listenCallback = () => {
+    const telegramStart = telegram.startPolling();
+    const publishTelegramStatus = (result) => {
+      app.locals.telegramHealth = {
+        ...(telegram.status || {}),
+        status: telegram.isPolling?.() ? 'polling' : (result?.reason === 'driver_off' ? 'disabled' : 'unconfigured'),
+        polling: telegram.isPolling?.() === true,
+        connectivity: 'unverified',
+        ...(result?.ok === false ? { reason: result.reason } : {})
+      };
+      logger.info(`TRYN Telegram ${result?.ok ? 'polling initialized' : `polling unavailable (${result?.reason || 'startup_failed'})`}`);
+    };
+    if (telegramStart && typeof telegramStart.then === 'function') {
+      telegramStart.then(publishTelegramStatus, () => publishTelegramStatus({ ok: false, reason: 'startup_failed' }));
+    } else {
+      publishTelegramStatus(telegramStart);
     }
     const schedulerStart = autonomyScheduler.start();
+    app.locals.autonomy = {
+      enabled: autonomyScheduler.enabled === true,
+      running: schedulerStart.started === true,
+      paused: autonomyStateNow.paused === true,
+      recoveryVerified: autonomyScheduler.isRecoveryVerified !== false,
+      persistenceAvailable: autonomyScheduler.isPersistenceAvailable,
+      recentJobs: autonomyScheduler.recentJobs || [],
+      recoveredJobs: autonomyScheduler.lastRecoveredJobs || 0,
+      status: schedulerStart.started ? 'active' : schedulerStart.reason === 'disabled' ? 'disabled' : schedulerStart.reason || 'stopped'
+    };
     if (schedulerStart.started) logger.info('autonomy scheduler enabled (paper only)');
     logger.info(
-      `TRYN running on http://${BIND_HOST}:${config.apiPort} (mode ${config.systemMode}, operational ${operationalState.describe().mode}, paper only, LIVE disabled; telegram ${telegramStart.ok ? 'polling started (read-only commands)' : `not started (${telegramStart.reason})`})`
+      `TRYN running on http://${BIND_HOST}:${config.apiPort} (mode ${config.systemMode}, operational ${operationalState.describe().mode}, paper only, LIVE disabled; telegram ${telegramStart && typeof telegramStart.then === 'function' ? 'initializing safely' : telegramStart.ok ? 'polling initialized' : `not started (${telegramStart.reason})`})`
     );
+  };
+  server = typeof serverFactory === 'function'
+    ? serverFactory(app, config.apiPort, BIND_HOST, listenCallback)
+    : app.listen(config.apiPort, BIND_HOST, listenCallback);
+
+  // Listen failures are emitted as `error` events by Node; the listen callback has no error
+  // parameter. Cleanup starts immediately and exits nonzero only after any initialized resources
+  // have been stopped/drained and SQLite has closed last.
+  server.once('error', (error) => {
+    logger.error(`TRYN failed to listen on http://${BIND_HOST}:${config.apiPort}: ${error.message}`);
+    if (!shutdown) shutdown = createShutdownController({ server, telegram, scheduler: autonomyScheduler, db, logger });
+    const cleanup = shutdown.run('listen_error');
+    cleanup.then(() => exit(1), (cleanupError) => {
+      logger.error(`TRYN startup cleanup failed: ${cleanupError.message}`);
+      exit(1);
+    });
   });
 
   // Safety net for any path that closes this listener outside the shutdown controller.
@@ -356,10 +465,37 @@ async function startServer() {
     }
   });
 
-  const shutdown = createShutdownController({ server, telegram, scheduler: autonomyScheduler, db, logger });
-  installSignalHandlers({ shutdown, logger });
+  shutdown = createShutdownController({ server, telegram, scheduler: autonomyScheduler, db, logger });
+  signalHandlersInstalled = installSignalHandlers({ shutdown, logger, processTarget });
+  activeDatabaseHandles.add(db);
 
   return app;
+  } catch (error) {
+    // Any partially initialized timer-bearing component is stopped before SQLite closes.
+    if (shutdown) {
+      try { await shutdown.run('startup_failure'); } catch { /* preserve the original startup error */ }
+    } else {
+      let schedulerStopped = true;
+      let telegramStopped = true;
+      try { if (autonomyScheduler && typeof autonomyScheduler.stop === 'function') await autonomyScheduler.stop(); } catch { schedulerStopped = false; }
+      try { if (telegram && typeof telegram.stopPolling === 'function') await telegram.stopPolling(); } catch { telegramStopped = false; }
+      let serverClosed = !server || server.listening === false;
+      try {
+        if (server && server.listening && typeof server.close === 'function') {
+          await new Promise((resolve, reject) => server.close((closeError) => closeError ? reject(closeError) : resolve()));
+          serverClosed = true;
+        }
+      } catch { serverClosed = false; }
+      if (ownsDatabaseHandle && db && db.open !== false && typeof db.close === 'function'
+        && schedulerStopped && telegramStopped && serverClosed) {
+        try { db.close(); activeDatabaseHandles.delete(db); } catch { /* retain startup error */ }
+      }
+    }
+    if (signalHandlersInstalled && typeof signalHandlersInstalled.remove === 'function') {
+      signalHandlersInstalled.remove();
+    }
+    throw error;
+  }
 }
 
 if (require.main === module) {
@@ -379,5 +515,6 @@ module.exports = {
   scheduleProcessExit,
   BIND_HOST,
   SHUTDOWN_TIMEOUT_MS,
-  SHUTDOWN_EXIT_GRACE_MS
+  SHUTDOWN_EXIT_GRACE_MS,
+  activeDatabaseHandles
 };

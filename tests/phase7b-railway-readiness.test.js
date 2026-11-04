@@ -33,7 +33,7 @@ test('Railway guide keeps live trading rejected and all risky workers disabled u
   assert.match(guide, /TRYN_AUTONOMY_ENABLED.*false/);
   assert.match(guide, /TRYN_TELEGRAM_DRIVER.*off/);
   assert.match(guide, /operational state OFF/i);
-  assert.match(guide, /reusing a database can therefore restore a prior ON state/i);
+  assert.match(guide, /resets a prior `ON` to a verified `OFF` at every process start/i);
   assert.match(guide, /State-changing routes require `TRYN_CONTROL_TOKEN`/);
   assert.match(guide, /GET routes do not require authentication/);
   assert.match(guide, /No Railway account data was inspected, no resource was created or changed, and no deployment/i);

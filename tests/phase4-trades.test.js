@@ -214,6 +214,9 @@ function bootTrades({ journal = () => jsonResponse({ simulated: true, liveTradin
       createElementNS: (_namespace, tagName) => createElement(tagName)
     },
     window: {},
+    setTimeout,
+    clearTimeout,
+    AbortController,
     TS: { buildLineChart: () => ({}) },
     fetch: async (url, init) => {
       const call = { method: (init && init.method) || 'GET', url, init };

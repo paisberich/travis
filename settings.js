@@ -264,6 +264,14 @@
       return;
     }
 
+    const reportedMode = mode.data && mode.data.mode;
+    if ((reportedMode !== 'ON' && reportedMode !== 'OFF')
+      || mode.data.verified !== true || mode.data.available !== true) {
+      dispatchPower({ type: 'LOAD_FAILED', message: 'THE BACKEND RETURNED AN UNVERIFIED SYSTEM STATE.', needsAuth: false });
+      dispatchSettings({ type: 'SETTINGS_INVALID_PAYLOAD' });
+      return;
+    }
+
     const view = api.settingsViewFrom({
       mode: mode.data,
       intelligence: status.data,
@@ -300,8 +308,14 @@
     dispatchPower({ type: 'TOGGLE_REQUESTED', target });
     const result = await api.setSystemMode(target);
     if (result.ok) {
-      // The displayed state comes from the server's answer, never from the click.
-      dispatchPower({ type: 'SAVE_OK', mode: result.data ? result.data.mode : target });
+      const mode = result.data && result.data.mode;
+      if ((mode !== 'ON' && mode !== 'OFF') || mode !== target
+        || result.data.verified !== true || result.data.available !== true || result.data.persisted !== true) {
+        dispatchPower({ type: 'SAVE_FAILED', message: 'THE BACKEND RETURNED AN UNVERIFIED OR INCONSISTENT SYSTEM STATE.', needsAuth: false });
+        return;
+      }
+      // The displayed state changes only when the backend confirms the requested transition.
+      dispatchPower({ type: 'SAVE_OK', mode });
       return;
     }
     const needsAuth = api.isAuthError(result);

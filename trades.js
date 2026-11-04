@@ -56,18 +56,28 @@
     return value === null || value === undefined || value === '' ? '—' : value;
   }
 
-  function metric(label, value) {
+  function metric(label, value, className = '') {
     const cell = el('div', 'position-metric');
     cell.appendChild(el('p', 'position-metric-label', label));
-    cell.appendChild(el('p', 'position-metric-value', orDash(value)));
+    cell.appendChild(el('p', 'position-metric-value' + (className ? ' ' + className : ''), orDash(value)));
     return cell;
   }
 
-  function block(label, value, { negative = false, muted = false } = {}) {
+  function pnlClassOptions(value) {
+    return {
+      negative: Number.isFinite(value) && value < 0,
+      positive: Number.isFinite(value) && value > 0,
+      muted: !Number.isFinite(value) || value === 0
+    };
+  }
+
+  function block(label, value, { negative = false, positive = false, muted = false } = {}) {
     const wrap = el('div', 'pnl-block');
     wrap.appendChild(el('span', 'pnl-label', label));
-    const amount = el('span', 'pnl-value' + (muted ? ' is-muted' : ''), orDash(value));
+    const amount = el('span', 'pnl-value' + (muted ? ' is-muted' : ''), positive && typeof value === 'string' && value !== '—' ? '+' + value : orDash(value));
     if (negative) amount.classList.add('is-negative');
+    else if (positive) amount.classList.add('is-positive');
+    else if (muted) amount.classList.add('is-neutral');
     wrap.appendChild(amount);
     return wrap;
   }
@@ -93,7 +103,10 @@
     if (row.mint) token.setAttribute('title', row.mint);
     head.appendChild(token);
     // The stored stage verbatim, uppercased: the actual recorded event, never a friendly rewrite.
-    head.appendChild(el('span', 'trade-stage', row.event));
+    const eventBadge = el('span', 'trade-stage', row.event);
+    const eventSide = String(row.side || '').toLowerCase();
+    if (eventSide === 'buy' || eventSide === 'sell') eventBadge.classList.add('is-' + eventSide);
+    head.appendChild(eventBadge);
     card.appendChild(head);
 
     if (row.mint) card.appendChild(el('p', 'trade-mint', row.mint));
@@ -101,7 +114,11 @@
     // Only where the stored payload actually carries figures.
     if (row.side || row.priceUsd !== null || row.notionalUsd !== null) {
       const metrics = el('div', 'position-metrics');
-      if (row.side) metrics.appendChild(metric('SIMULATED SIDE', row.side.toUpperCase()));
+      if (row.side) {
+        const side = String(row.side).toUpperCase();
+        const sideClass = side === 'BUY' || side === 'SELL' ? 'trade-side is-' + side.toLowerCase() : '';
+        metrics.appendChild(metric('SIMULATED SIDE', side, sideClass));
+      }
       metrics.appendChild(metric('FILL PRICE', api.formatPrice(row.priceUsd)));
       metrics.appendChild(metric('QUANTITY', api.formatQuantity(row.quantity)));
       metrics.appendChild(metric('NOTIONAL (USD)', api.formatUsd(row.notionalUsd)));
@@ -114,9 +131,7 @@
       if (row.entryFeeUsd !== null) pnlRow.appendChild(block('FEE · PAPER', api.formatUsd(row.entryFeeUsd)));
       // Realized P&L exists only on a stored closure event, and it is never summed anywhere.
       if (row.realizedPnlUsd !== null) {
-        pnlRow.appendChild(block('REALIZED P&L · PAPER', api.formatUsd(row.realizedPnlUsd), {
-          negative: row.realizedPnlUsd < 0
-        }));
+        pnlRow.appendChild(block('REALIZED P&L · PAPER', api.formatUsd(row.realizedPnlUsd), pnlClassOptions(row.realizedPnlUsd)));
       }
       card.appendChild(pnlRow);
     }

@@ -79,8 +79,7 @@ Telegram clients ──► https://<hostname> ──► Caddy (:80/:443, Let's E
 ## C. Runtime setup (future VM — not yet executed)
 
 **Node.js**
-- Required version: **`>=22`** (`package.json` → `engines.node`), matching locked
-  `better-sqlite3@13.0.3`. Use an actively maintained Node LTS release 22 or newer.
+- Required version: **`>=22`** (`package.json` → `engines.node`), with npm (the repository uses `npm ci`, `npm start`, and `npm test`). The current runtime and tests use the locked `better-sqlite3` native SQLite driver; validate the selected architecture's install during a controlled host test.
 - Install and run (repository checked out at `/opt/tryn` on branch
   `feat/phase5-oracle-readiness` or its successor):
 
@@ -112,7 +111,7 @@ Telegram clients ──► https://<hostname> ──► Caddy (:80/:443, Let's E
 
 ```ini
 [Unit]
-Description=TRYN backend (Express API + read-only Telegram polling)
+Description=TRYN backend (Express API + optional Telegram polling)
 After=network-online.target
 Wants=network-online.target
 
@@ -164,7 +163,8 @@ document; none are committed to Git** (`.env*` is gitignored except the placehol
 | `TELEGRAM_BOT_TOKEN` | secret | Server-side bot credential. Used to validate Mini App `initData` (HMAC) and, when polling, to call the Bot API. Never logged. |
 | `TRYN_TELEGRAM_CHAT_IDS` | comma-separated numeric ids | Operator/Mini App allowlist. The bot stays inert and the session exchange refuses everyone unless this matches the verified user id. |
 | `TRYN_TELEGRAM_DRIVER` | `polling` (default is `off`) | Explicit opt-in to outbound polling. With `off` (the test default) no network polling starts. |
-| `TRYN_CONTROL_TOKEN` | secret | Operator credential for every state-changing route. If unset, those routes answer `503 control_disabled` (fail-closed, not open). |
+| `TRYN_CONTROL_TOKEN` | secret, optional | Operator credential for every state-changing route. Takes precedence over the file. If neither source is configured, those routes answer `503 control_disabled` (fail-closed, not open). |
+| `TRYN_CONTROL_TOKEN_FILE` | absolute path, optional | Private credential file (default `~/.config/tryn/operator-token`), mode `0600`, parent `0700`, owned by the service user, outside the repository. Preferred on hosts without a secret-variable field. See `docs/wispbyte-deployment.md`. |
 | `TRYN_SYSTEM_MODE` | `PAPER` (the default) | Operational mode. `LIVE` is rejected by configuration validation at startup — live trading stays disabled. |
 | `TRYN_API_PORT` | optional; use the platform-assigned port only when the host does not supply `PORT`; otherwise leave unset | Explicit HTTP listen port. Must be a decimal integer from `1` through `65535`. Takes precedence over `PORT`, then defaults to `4100`. |
 | `PORT` | platform-provided when available; on Wispbyte, do not assume it is injected | Fallback HTTP listen port when `TRYN_API_PORT` is unset. If Wispbyte does not set it, configure `TRYN_API_PORT` in the server's startup/environment settings to the assigned port (for example, `14677`). The application binds to `0.0.0.0`; a configured port alone does not establish external reachability or panel port mapping. |
@@ -190,12 +190,7 @@ lifecycle facts — see `tests/phase5-oracle-readiness.test.js`).
   side by `journal_mode = WAL`. Never put them on different filesystems and never move one
   without the others; move the whole directory (stop the service first).
 - **Migrations run during startup and fail closed** — verified against the current code
-  (`backend/db/index.js`): seven ordered migrations are applied inside individual
-  transactions and recorded in `schema_migrations`; a failing migration is rolled back, the
-  error propagates, `backend/index.js` logs `Failed to start TRYN backend: …` and exits
-  non-zero without ever listening. A partially migrated database is therefore never reported
-  as current, and systemd restarts into the same failure loudly rather than serving an
-  unhealthy instance.
+  (`backend/db/index.js`): **schema version `11`** is distinct from the migration count: there are **eleven migration records** (`0001` through `0011`) in `schema_migrations`. Pending migrations are applied in order, each inside its own transaction and recorded in the ledger; a failing migration is rolled back, the error propagates, and `initializeDatabase()` closes the partially opened SQLite handle while preserving the migration error. Startup must be verified with the actual host/runtime before any readiness claim; readiness is `/api/ready` and fails closed if the persisted risk state is unavailable.
 - **Backup (WAL-consistent).** Prefer SQLite's online backup, which is safe while the service
   is running and always yields a transactionally consistent copy:
 
@@ -268,8 +263,7 @@ systemctl status tryn
 journalctl -u tryn -f
 ```
 
-Expected healthy markers in the journal: `TRYN running on http://0.0.0.0:4100 …` (with the
-actual mode) and, when polling is enabled, `polling started (read-only commands)`.
+`GET /api/health` is liveness only and can return 200 while dependencies are incomplete. Use `GET /api/ready` as the dependency/readiness gate; it returns 503 when SQLite, PAPER-only intelligence, operational state, or persistent risk state cannot be verified. Provider and Telegram connectivity remain explicitly unverified unless separately tested. The readiness response does not make an external provider call.
 
 **Health check**
 
@@ -278,7 +272,7 @@ curl -fsS http://127.0.0.1:4100/api/health          # local
 curl -fsS https://<hostname>/api/health             # through Caddy, after DNS + certificate
 ```
 
-Both must return HTTP 200 with `"status":"ok"` and `"liveTradingEnabled":false`.
+`/api/health` returns HTTP 200 with `"status":"ok"` and `"liveTradingEnabled":false` when the process is alive. `/api/ready` returns 200 only when local required state is verified, otherwise 503; neither endpoint verifies external market-provider or Telegram connectivity.
 
 **Database survives a controlled restart**
 

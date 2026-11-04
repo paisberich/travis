@@ -79,7 +79,7 @@ async function withBackend(run, { operationalState = 'ON' } = {}) {
         return { status: 'ok', scannedAt: new Date().toISOString(), candidates: [], rejected: [], warnings: [], snapshotsPersisted: 0 };
       },
       getLatestScan: () => null,
-      providers: { helius: { enabled: false } }
+      providers: { dexScreener: {}, helius: { enabled: false } }
     };
     const pipeline = createIntelligencePipeline({ config, db, marketIntelligence, operationalState: store });
     const app = createApp({ ...config, db, marketIntelligence, intelligencePipeline: pipeline, operationalState: store, sessionManager });
@@ -186,6 +186,9 @@ function bootSettings({
       createElement: (tagName) => createElement(tagName)
     },
     window: {},
+    setTimeout,
+    clearTimeout,
+    AbortController,
     TS: { copyToClipboard: async () => { throw new Error('copy must not be used'); } },
     fetch: async (url, init) => {
       const call = { method: (init && init.method) || 'GET', url };
@@ -546,7 +549,7 @@ test('the persisted ON/OFF control saves through the existing authenticated rout
       mode: (call) => {
         // The page reads and writes /api/system/mode; the stub records both.
         return call.method === 'POST'
-          ? jsonResponse({ changed: true, mode: 'OFF' })
+          ? jsonResponse({ changed: true, mode: 'OFF', verified: true, available: true, persisted: true })
           : jsonResponse(snap.mode.body);
       },
       version: () => jsonResponse(snap.version.body),

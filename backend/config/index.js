@@ -1,5 +1,6 @@
 const path = require('node:path');
 const dotenv = require('dotenv');
+const { loadOperatorCredential, FILE_ENV: OPERATOR_CREDENTIAL_FILE_ENV } = require('../auth/operator-credential');
 const { DEFAULT_FILTERS } = require('../market/filters');
 const { DEFAULT_RANKING_WEIGHTS } = require('../market/ranking');
 const { DEFAULT_UNKNOWN_DEPTH_FALLBACK_BPS } = require('../paper/positions');
@@ -15,7 +16,12 @@ const {
   MAX_MINIAPP_SESSION_TTL_MS
 } = require('../telegram/miniapp-session');
 
-dotenv.config();
+// Resolve `.env` against this file, not `process.cwd()`. Hosting panels that start Node from a
+// different directory otherwise load nothing and log `injected env (0) from .env`. Values already
+// present in the real environment keep precedence, exactly as before. The operator credential has
+// its own file/private-path resolution and does not depend on this file being parsed.
+const PROJECT_ENV_PATH = path.join(path.resolve(__dirname, '..', '..'), '.env');
+dotenv.config({ path: PROJECT_ENV_PATH, quiet: true });
 
 const VALID_SYSTEM_MODES = new Set(['OFF', 'PAPER', 'LIVE']);
 const DEFAULT_AUTONOMY_INTERVALS = Object.freeze({
@@ -104,8 +110,17 @@ function decisionProvider(env) {
   return provider;
 }
 
-function createConfig(overrides = {}) {
+function createConfig(overrides = {}, { loadCredentialFile = false } = {}) {
   const env = { ...process.env, ...overrides };
+  const credentialConfiguredExplicitly = Object.hasOwn(overrides, 'TRYN_CONTROL_TOKEN')
+    || Object.hasOwn(overrides, OPERATOR_CREDENTIAL_FILE_ENV);
+  const operatorCredential = loadCredentialFile || credentialConfiguredExplicitly
+    ? loadOperatorCredential({ env })
+    : {
+      token: typeof env.TRYN_CONTROL_TOKEN === 'string' ? env.TRYN_CONTROL_TOKEN : '',
+      source: env.TRYN_CONTROL_TOKEN ? 'environment' : 'unresolved',
+      error: null
+    };
   const systemMode = validateSystemMode(env.TRYN_SYSTEM_MODE || 'PAPER');
   const databaseUrl = env.DATABASE_URL || path.join(process.cwd(), 'data', 'tryn.db');
   const marketFreshnessMs = numericSetting(env, 'TRYN_MARKET_MAX_FRESHNESS_MS', DEFAULT_FILTERS.maxFreshnessMs, {
@@ -250,9 +265,13 @@ function createConfig(overrides = {}) {
       })
     },
     control: {
-      // No control route is enabled until an operator token is configured server-side.
-      token: env.TRYN_CONTROL_TOKEN || '',
-      enabled: Boolean(env.TRYN_CONTROL_TOKEN)
+      // Environment configuration remains supported; otherwise use a private file outside the
+      // repository. Any missing/unsafe file produces an empty credential and a disabled surface.
+      token: operatorCredential.token,
+      enabled: Boolean(operatorCredential.token),
+      source: operatorCredential.source,
+      configurationError: operatorCredential.error,
+      credentialFileEnv: OPERATOR_CREDENTIAL_FILE_ENV
     },
     auth: {
       // Browser sessions are only a transport for the same operator authority: they can only be
@@ -274,9 +293,8 @@ function createConfig(overrides = {}) {
       })
     },
     telegram: {
-      // Read-only Telegram support is enabled explicitly and independently of all control paths:
-      // it never reaches into the operator token, the risk gate or the kill switch, and it only
-      // ever talks to its own polling data reader (created in `backend/telegram/gateway`).
+      // Telegram polling is explicit opt-in and private-chat controls use the existing
+      // operational, autonomy and risk services through the backend gateway.
       driver: String(env.TRYN_TELEGRAM_DRIVER || 'off').trim().toLowerCase(),
       operatorChatIds: parseChatIds(env.TRYN_TELEGRAM_CHAT_IDS),
       // Bounded lifetime of a read-only Mini App session (POST /api/telegram/session). The
@@ -312,7 +330,7 @@ function createConfig(overrides = {}) {
       walletPublicKey: env.WALLET_PUBLIC_KEY || '',
       twitterApiKey: env.TWITTER_API_KEY || '',
       twitterApiSecret: env.TWITTER_API_SECRET || '',
-      controlToken: env.TRYN_CONTROL_TOKEN || ''
+      controlToken: operatorCredential.token
     },
     development: {
       enabled: env.NODE_ENV !== 'production',
@@ -328,6 +346,7 @@ function createConfig(overrides = {}) {
 module.exports = {
   VALID_SYSTEM_MODES,
   DECISION_PROVIDERS,
+  PROJECT_ENV_PATH,
   numericSetting,
   validateSystemMode,
   decisionProvider,

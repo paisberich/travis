@@ -110,6 +110,22 @@ function createSessionManager({
   const touchSession = db.prepare('UPDATE operator_sessions SET last_seen_at = ? WHERE id = ?');
   const revokeSession = db.prepare('UPDATE operator_sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL');
   const deleteExpired = db.prepare('DELETE FROM operator_sessions WHERE expires_at < ? OR (revoked_at IS NOT NULL AND revoked_at < ?)');
+  const selectCredentialFingerprint = db.prepare("SELECT value FROM system_metadata WHERE key = 'operator_credential_fingerprint'");
+  const saveCredentialFingerprint = db.prepare(`
+    INSERT INTO system_metadata (key, value, updated_at)
+    VALUES ('operator_credential_fingerprint', ?, CURRENT_TIMESTAMP)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
+  `);
+  const currentCredentialFingerprint = sha256(operatorToken);
+  const storedCredentialFingerprint = selectCredentialFingerprint.get()?.value;
+  if (storedCredentialFingerprint !== currentCredentialFingerprint) {
+    const invalidate = db.transaction(() => {
+      db.prepare('UPDATE operator_sessions SET revoked_at = ? WHERE revoked_at IS NULL')
+        .run(new Date(now()).toISOString());
+      saveCredentialFingerprint.run(currentCredentialFingerprint);
+    });
+    invalidate();
+  }
 
   function getState() {
     return { enabled: Boolean(operatorToken), ttlMs: sessionTtlMs, limiter: limiter.getState() };

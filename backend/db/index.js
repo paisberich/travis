@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const Database = require('better-sqlite3');
 
-const CURRENT_SCHEMA_VERSION = '7';
+const CURRENT_SCHEMA_VERSION = '11';
 
 /**
  * Ordered, additive migrations.
@@ -308,6 +308,85 @@ const MIGRATIONS = [
       `CREATE INDEX IF NOT EXISTS idx_miniapp_sessions_expires
         ON miniapp_sessions(expires_at)`
     ]
+  },
+  {
+    id: '0008-phase6-telegram-controls',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS autonomy_state_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        previous_paused INTEGER NOT NULL,
+        paused INTEGER NOT NULL,
+        actor TEXT NOT NULL,
+        source TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_autonomy_state_events_created
+        ON autonomy_state_events(created_at DESC)`,
+      `INSERT OR IGNORE INTO system_metadata (key, value) VALUES ('autonomy_paused', 'true')`
+    ]
+  },
+  {
+    id: '0009-phase6-risk-state-audit',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS risk_state_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        previous_engaged INTEGER,
+        engaged INTEGER NOT NULL CHECK (engaged IN (0, 1)),
+        reason TEXT,
+        actor TEXT NOT NULL,
+        source TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_risk_state_events_created
+        ON risk_state_events(created_at DESC)`,
+      // Existing databases are initialized, not fresh. A pending marker inserted before
+      // migrations on a truly empty database is preserved for its explicit bootstrap step.
+      `INSERT OR IGNORE INTO system_metadata (key, value) VALUES ('risk_state_bootstrap', 'initialized')`,
+      `INSERT OR IGNORE INTO system_metadata (key, value) VALUES ('risk_state_bootstrap_origin', 'existing')`,
+    ]
+  },
+  {
+    id: '0010-phase6-scheduler-jobs',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS scheduler_jobs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task TEXT NOT NULL CHECK (task IN ('monitor', 'scan', 'evaluate')),
+        status TEXT NOT NULL CHECK (status IN ('running', 'succeeded', 'failed', 'interrupted')),
+        result_code TEXT,
+        started_at TEXT NOT NULL,
+        finished_at TEXT
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_scheduler_jobs_started
+        ON scheduler_jobs(started_at DESC)`,
+      `CREATE INDEX IF NOT EXISTS idx_scheduler_jobs_status
+        ON scheduler_jobs(status, id)`
+    ]
+  },
+  {
+    id: '0011-phase8-scan-lifecycle',
+    statements: [
+      // One durable row per discovery run. Counts and stable warning codes only; no provider
+      // payloads, token addresses or credentials are copied here.
+      `CREATE TABLE IF NOT EXISTS market_scan_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        status TEXT NOT NULL CHECK (status IN ('requested', 'running', 'completed', 'failed', 'cancelled')),
+        source TEXT NOT NULL,
+        requested_by TEXT NOT NULL,
+        requested_at TEXT NOT NULL,
+        started_at TEXT,
+        finished_at TEXT,
+        discovered_count INTEGER,
+        candidate_count INTEGER,
+        rejected_count INTEGER,
+        warning_count INTEGER,
+        warnings TEXT,
+        error_code TEXT
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_market_scan_runs_requested
+        ON market_scan_runs(requested_at DESC)`,
+      `CREATE INDEX IF NOT EXISTS idx_market_scan_runs_status
+        ON market_scan_runs(status, id DESC)`
+    ]
   }
 ];
 
@@ -392,7 +471,12 @@ function runMigrations(db, { migrations = MIGRATIONS, schemaVersion = CURRENT_SC
   return { applied: appliedNow, pending: migrations.filter((m) => !applied.has(m.id)).length - appliedNow.length };
 }
 
-async function initializeDatabase(databaseUrl = './data/tryn.db', { now = Date.now } = {}) {
+async function initializeDatabase(databaseUrl = './data/tryn.db', {
+  now = Date.now,
+  initialKillSwitchEngaged = false,
+  migrations = MIGRATIONS,
+  databaseFactory = (filename) => new Database(filename)
+} = {}) {
   const isMemoryDatabase = databaseUrl === ':memory:';
   const resolvedPath = isMemoryDatabase
     ? databaseUrl
@@ -402,17 +486,84 @@ async function initializeDatabase(databaseUrl = './data/tryn.db', { now = Date.n
 
   if (!isMemoryDatabase) fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
 
-  const db = new Database(resolvedPath);
-  db.pragma('journal_mode = WAL');
-  db.pragma('foreign_keys = ON');
+  const db = databaseFactory(resolvedPath);
+  try {
+    const freshDatabase = db.prepare(`SELECT COUNT(*) AS count FROM sqlite_master
+      WHERE type IN ('table', 'index', 'view', 'trigger') AND name NOT LIKE 'sqlite_%'`).get().count === 0;
+    db.pragma('journal_mode = WAL');
+    db.pragma('foreign_keys = ON');
 
-  runMigrations(db, { now });
+    if (freshDatabase) {
+      // Record bootstrap intent before migrations. If initialization crashes partway through,
+      // the next startup can resume only this explicitly started fresh-database bootstrap.
+      db.exec(`CREATE TABLE IF NOT EXISTS system_metadata (
+        key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )`);
+      db.prepare(`INSERT OR IGNORE INTO system_metadata (key, value)
+        VALUES ('risk_state_bootstrap', 'pending')`).run();
+      db.prepare(`INSERT OR IGNORE INTO system_metadata (key, value)
+        VALUES ('risk_state_bootstrap_origin', 'pending_fresh')`).run();
+    }
 
-  db.all = function all(sql, params = []) {
-    return db.prepare(sql).all(params);
-  };
+    runMigrations(db, { now, migrations });
 
-  return db;
+    const bootstrap = db.prepare(`SELECT value FROM system_metadata WHERE key = 'risk_state_bootstrap'`).get();
+    const bootstrapOrigin = db.prepare(`SELECT value FROM system_metadata WHERE key = 'risk_state_bootstrap_origin'`).get();
+    const stateRows = db.prepare(`SELECT value FROM risk_state WHERE key = 'kill_switch'`).all();
+    if (!bootstrap || !['pending', 'initialized'].includes(bootstrap.value)
+      || !bootstrapOrigin || !['pending_fresh', 'existing', 'initialized'].includes(bootstrapOrigin.value)
+      || stateRows.length > 1) {
+      throw new Error('Risk-state initialization marker is missing or malformed.');
+    }
+    if (bootstrap.value === 'pending' && bootstrapOrigin.value === 'pending_fresh' && stateRows.length === 0) {
+      const initializedAt = new Date(now()).toISOString();
+      const initializeRiskState = db.transaction(() => {
+        const value = JSON.stringify({
+          engaged: Boolean(initialKillSwitchEngaged),
+          reason: initialKillSwitchEngaged ? 'configured_at_startup' : null,
+          actor: initialKillSwitchEngaged ? 'config' : 'database_initialization'
+        });
+        db.prepare(`INSERT INTO risk_state (key, value, updated_at) VALUES ('kill_switch', ?, ?)`)
+          .run(value, initializedAt);
+        db.prepare(`INSERT INTO risk_state_events
+          (previous_engaged, engaged, reason, actor, source, created_at)
+          VALUES (NULL, ?, ?, ?, 'database_initialization', ?)`).run(
+          Number(Boolean(initialKillSwitchEngaged)),
+          initialKillSwitchEngaged ? 'configured_at_startup' : null,
+          initialKillSwitchEngaged ? 'config' : 'database_initialization',
+          initializedAt
+        );
+        db.prepare(`UPDATE system_metadata SET value = 'initialized', updated_at = ?
+          WHERE key = 'risk_state_bootstrap' AND value = 'pending'`).run(initializedAt);
+        db.prepare(`UPDATE system_metadata SET value = 'initialized', updated_at = ?
+          WHERE key = 'risk_state_bootstrap_origin' AND value = 'pending_fresh'`).run(initializedAt);
+      });
+      initializeRiskState();
+    } else if (bootstrap.value === 'pending' && stateRows.length === 1) {
+      // A prior fresh bootstrap committed its state row but crashed before changing the marker.
+      // Validate the committed row; never overwrite it from current process defaults.
+      const row = stateRows[0];
+      let persisted;
+      try { persisted = JSON.parse(row.value); } catch { throw new Error('Fresh risk-state bootstrap row is corrupt.'); }
+      if (!persisted || typeof persisted.engaged !== 'boolean') throw new Error('Fresh risk-state bootstrap row is malformed.');
+      db.prepare(`UPDATE system_metadata SET value = 'initialized', updated_at = CURRENT_TIMESTAMP
+        WHERE key = 'risk_state_bootstrap' AND value = 'pending'`).run();
+      db.prepare(`UPDATE system_metadata SET value = 'initialized', updated_at = CURRENT_TIMESTAMP
+        WHERE key = 'risk_state_bootstrap_origin' AND value = 'pending_fresh'`).run();
+    }
+    if (bootstrap.value === 'pending' && bootstrapOrigin.value !== 'pending_fresh') {
+      throw new Error('An existing database cannot initialize missing kill-switch state.');
+    }
+
+    db.all = function all(sql, params = []) {
+      return db.prepare(sql).all(params);
+    };
+
+    return db;
+  } catch (error) {
+    try { if (db.open) db.close(); } catch { /* preserve initialization failure */ }
+    throw error;
+  }
 }
 
 module.exports = {

@@ -1,10 +1,33 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const os = require('node:os');
+const path = require('node:path');
+const { execFileSync } = require('node:child_process');
 const request = require('supertest');
 
-const { createConfig, validateSystemMode } = require('../backend/config');
+const { PROJECT_ENV_PATH, createConfig, validateSystemMode } = require('../backend/config');
+const { FILE_ENV, defaultCredentialPath } = require('../backend/auth/operator-credential');
 const { initializeDatabase } = require('../backend/db');
 const { createApp } = require('../backend/app');
+
+test('operator credential defaults to a private path outside the repository and remains fail-closed when absent', () => {
+  const config = createConfig({ TRYN_CONTROL_TOKEN: '', [FILE_ENV]: '/definitely-missing/tryn-operator-token' });
+  assert.equal(config.control.token, '');
+  assert.equal(config.control.enabled, false);
+  assert.equal(config.control.configurationError, 'missing_file');
+  assert.equal(defaultCredentialPath('/srv/container'), '/srv/container/.config/tryn/operator-token');
+});
+
+test('the env file is resolved from the project root, not from the startup working directory', () => {
+  const expected = path.join(path.resolve(__dirname, '..'), '.env');
+  assert.equal(PROJECT_ENV_PATH, expected);
+  const printed = execFileSync(process.execPath, [
+    '-e',
+    'process.stdout.write(require(process.argv[1]).PROJECT_ENV_PATH)',
+    path.join(__dirname, '..', 'backend', 'config')
+  ], { cwd: os.tmpdir(), encoding: 'utf8' });
+  assert.equal(printed, expected);
+});
 
 test('system mode validation disables live trading', () => {
   assert.throws(() => validateSystemMode('LIVE'), /LIVE trading is disabled/i);

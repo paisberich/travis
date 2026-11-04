@@ -347,8 +347,9 @@ test('criterion 9: the power state machine only shows a state the server confirm
 
   // A state the backend cannot confirm (unmanaged or unknown) is never shown as running.
   const unmanaged = apiClient.powerReducer(apiClient.initialPowerState(), { type: 'LOAD_OK', mode: 'UNMANAGED' });
-  assert.equal(unmanaged.confirmedMode, 'OFF');
-  assert.match(unmanaged.message, /UNMANAGED/);
+  assert.equal(unmanaged.confirmedMode, null);
+  assert.equal(unmanaged.phase, 'error');
+  assert.match(unmanaged.message, /unverified/i);
 
   // A toggle is ignored while a save is in flight, and a no-op toggle is ignored too.
   const saving = apiClient.powerReducer(apiClient.powerReducer(apiClient.initialPowerState(), { type: 'LOAD_OK', mode: 'OFF' }), { type: 'TOGGLE_REQUESTED', target: 'ON' });

@@ -6,7 +6,7 @@ const SAFE_FAILURE_CODES = new Set([
   'market_intelligence_unavailable', 'scan_not_usable', 'evaluation_unavailable',
   'no_new_scheduler_scan', 'scheduler_scan_superseded', 'evaluation_guard_unavailable',
   'evaluation_guard_blocked', 'rate_limited', 'concurrency_limited', 'evaluation_not_completed',
-  'scheduler_stopped', 'unknown_task'
+  'scheduler_stopped', 'scheduler_state_unavailable', 'unknown_task', 'autonomy_paused', 'emergency_stop_engaged', 'risk_state_unavailable'
 ]);
 
 let runningScheduler = null;
@@ -39,7 +39,10 @@ function createAutonomyScheduler({
   marketIntelligence = null,
   intelligencePipeline = null,
   operationalState = null,
+  autonomyPaused = false,
+  safetyState = null,
   evaluateGuard = null,
+  jobStore = null,
   logger = null,
   timers = globalThis
 } = {}) {
@@ -63,14 +66,33 @@ function createAutonomyScheduler({
   let stopped = false;
   let stopPromise = null;
   let schedulerScan = null;
+  let autonomyPausedState = Boolean(autonomyPaused);
   let scanSequence = 0;
   let evaluatedSequence = 0;
+  let recoveryVerified = !jobStore;
+  let lastRecoveredJobs = 0;
+  const store = jobStore && typeof jobStore.begin === 'function' && typeof jobStore.finish === 'function'
+    && typeof jobStore.recoverInterrupted === 'function' && typeof jobStore.getRecent === 'function'
+    ? jobStore
+    : null;
+  const jobIds = new Map();
 
   function reportFailure(task, code) {
     try {
       if (typeof log.warn === 'function') log.warn({ task, code }, 'autonomy scheduler task failed');
     } catch {
       // Logging must not turn a handled scheduler failure into an unhandled rejection.
+    }
+  }
+
+  function safetyBlockReason() {
+    if (typeof safetyState !== 'function') return null;
+    try {
+      const state = safetyState();
+      if (!state || state.stateVerified !== true || state.persistenceAvailable !== true) return 'risk_state_unavailable';
+      return state.killSwitch === true ? 'emergency_stop_engaged' : null;
+    } catch {
+      return 'risk_state_unavailable';
     }
   }
 
@@ -89,16 +111,66 @@ function createAutonomyScheduler({
     return { ok: true, result };
   }
 
+  function recoverInterruptedJobs() {
+    if (!jobStore) return { recovered: 0, verified: true };
+    if (!store || typeof store.recoverInterrupted !== 'function') return { recovered: 0, verified: false };
+    try {
+      const recovered = store.recoverInterrupted({ at: new Date().toISOString() });
+      if (!recovered || recovered.ok !== true) return { recovered: 0, verified: false };
+      lastRecoveredJobs = Number(recovered.recovered) || 0;
+      recoveryVerified = true;
+      return { recovered: lastRecoveredJobs, verified: true };
+    } catch {
+      return { recovered: 0, verified: false };
+    }
+  }
+
+  function beginDurableJob(task) {
+    if (!store) return { ok: true, id: null };
+    try {
+      const job = store.begin({ task, at: new Date().toISOString() });
+      if (!job || !Number.isSafeInteger(job.id)) return { ok: false, reason: 'scheduler_state_unavailable' };
+      jobIds.set(task, job.id);
+      return { ok: true, id: job.id };
+    } catch {
+      return { ok: false, reason: 'scheduler_state_unavailable' };
+    }
+  }
+
+  function finishDurableJob(task, id, result) {
+    if (!store || !Number.isSafeInteger(id)) return true;
+    try {
+      const status = result?.ok === true
+        ? 'succeeded'
+        : (result?.reason === 'scheduler_stopped' ? 'interrupted' : 'failed');
+      const finished = store.finish(id, {
+        status,
+        code: result?.ok === true ? null : safeResultCode(result?.reason),
+        at: new Date().toISOString()
+      });
+      if (finished?.ok !== true) return false;
+      if (status === 'failed' || status === 'interrupted') reportFailure(task, finished.resultCode || 'task_failed');
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (jobIds.get(task) === id) jobIds.delete(task);
+    }
+  }
+
   async function runScan() {
     schedulerScan = null;
     if (!isVerifiedOn(operationalState)) return { ok: false, reason: 'operational_state_blocked' };
+    if (autonomyPausedState) return { ok: false, reason: 'autonomy_paused' };
+    const safetyBlock = safetyBlockReason();
+    if (safetyBlock) return { ok: false, reason: safetyBlock };
     if (!marketIntelligence || typeof marketIntelligence.scan !== 'function'
       || typeof marketIntelligence.getLatestScan !== 'function'
       || typeof marketIntelligence.getLatestScanVersion !== 'function') {
       return { ok: false, reason: 'market_intelligence_unavailable' };
     }
 
-    const result = await marketIntelligence.scan();
+    const result = await marketIntelligence.scan({ source: 'autonomy', actor: 'scheduler' });
     const latest = marketIntelligence.getLatestScan();
     const version = marketIntelligence.getLatestScanVersion();
     if (!result || result.status !== 'ok' || !Array.isArray(result.candidates)
@@ -117,6 +189,15 @@ function createAutonomyScheduler({
     if (!isVerifiedOn(operationalState)) {
       schedulerScan = null;
       return { ok: false, reason: 'operational_state_blocked' };
+    }
+    if (autonomyPausedState) {
+      schedulerScan = null;
+      return { ok: false, reason: 'autonomy_paused' };
+    }
+    const safetyBlock = safetyBlockReason();
+    if (safetyBlock) {
+      schedulerScan = null;
+      return { ok: false, reason: safetyBlock };
     }
     if (!schedulerScan || schedulerScan.sequence <= evaluatedSequence) {
       return { ok: false, reason: 'no_new_scheduler_scan' };
@@ -169,10 +250,22 @@ function createAutonomyScheduler({
     if (!started || stopped) return Promise.resolve({ ok: false, reason: 'scheduler_stopped' });
     if (activeCycles.has(task)) return activeCycles.get(task);
 
+    let jobId = null;
     let cycle;
     cycle = Promise.resolve()
-      .then(() => runTaskImpl[task]())
+      .then(() => {
+        if (stopped || !started) return { ok: false, reason: 'scheduler_stopped' };
+        const job = beginDurableJob(task);
+        if (!job.ok) return { ok: false, reason: job.reason };
+        jobId = job.id;
+        if (jobId !== null) jobIds.set(task, jobId);
+        return Promise.resolve().then(() => runTaskImpl[task]());
+      })
       .then((result) => {
+        if (jobId !== null && !finishDurableJob(task, jobId, result)) {
+          reportFailure(task, 'scheduler_state_unavailable');
+          return { ok: false, reason: 'scheduler_state_unavailable' };
+        }
         if (result && result.ok === false) reportFailure(task, safeResultCode(result.reason));
         return result;
       })
@@ -180,6 +273,7 @@ function createAutonomyScheduler({
         const code = safeFailureCode(error);
         reportFailure(task, code);
         if (task === 'scan') schedulerScan = null;
+        if (jobId !== null) finishDurableJob(task, jobId, { ok: false, reason: code });
         return { ok: false, reason: code };
       })
       .finally(() => {
@@ -190,11 +284,18 @@ function createAutonomyScheduler({
   }
 
   function start() {
-    if (!enabled) return { ok: true, started: false, reason: 'disabled' };
     if (started) return { ok: true, started: true, alreadyStarted: true };
     if (stopped) return { ok: false, started: false, reason: 'scheduler_stopped' };
+    if (!enabled) return { ok: true, started: false, reason: 'disabled' };
     if (runningScheduler && runningScheduler !== scheduler) {
       return { ok: false, started: false, reason: 'scheduler_already_running' };
+    }
+    if (!recoveryVerified) {
+      const recovery = recoverInterruptedJobs();
+      if (!recovery.verified) {
+        reportFailure('recovery', 'scheduler_state_unavailable');
+        return { ok: false, started: false, reason: 'scheduler_state_unavailable' };
+      }
     }
     if (typeof timers.setInterval !== 'function' || typeof timers.clearInterval !== 'function') {
       return { ok: false, started: false, reason: 'timer_api_unavailable' };
@@ -212,6 +313,12 @@ function createAutonomyScheduler({
       // Logging is best-effort only.
     }
     return { ok: true, started: true };
+  }
+
+  function setAutonomyPaused(paused) {
+    autonomyPausedState = Boolean(paused);
+    if (autonomyPausedState) schedulerScan = null;
+    return { ok: true, paused: autonomyPausedState, autonomyEnabled: enabled, schedulerRunning: started && !stopped };
   }
 
   function stop() {
@@ -235,6 +342,13 @@ function createAutonomyScheduler({
     start,
     stop,
     trigger,
+    setAutonomyPaused,
+    get isPersistenceAvailable() { return store ? true : null; },
+    get isRecoveryVerified() { return recoveryVerified; },
+    get lastRecoveredJobs() { return lastRecoveredJobs; },
+    get activeJobIds() { return [...jobIds.entries()].map(([task, id]) => ({ task, id })); },
+    get recentJobs() { return store ? store.getRecent({ limit: 20 }) : []; },
+    get isAutonomyPaused() { return autonomyPausedState; },
     get isRunning() { return started && !stopped; },
     get activeTasks() { return [...activeCycles.keys()]; }
   };

@@ -65,6 +65,22 @@ class HttpJsonClient {
     this.now = now;
     this.sleep = sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.rateLimiter = new RateLimiter({ minIntervalMs, now, sleep: this.sleep });
+    // Connectivity is derived from real completed requests only. A cache hit is deliberately not
+    // treated as fresh provider health, and an unsuccessful request is never reported as zero data.
+    this.health = {
+      status: 'unverified',
+      lastAttemptAt: null,
+      lastSuccessAt: null,
+      lastFailureAt: null,
+      lastErrorCode: null,
+      consecutiveFailures: 0,
+      lastLatencyMs: null
+    };
+  }
+
+  /** Sanitized provider health for read-only status endpoints. Never includes URLs or payloads. */
+  getHealth() {
+    return { provider: this.provider, ...this.health };
   }
 
   async requestJson({ url, method = 'GET', headers = {}, body, cacheKey, cacheTtlMs, staleCacheTtlMs, cache = true }) {
@@ -81,7 +97,30 @@ class HttpJsonClient {
     });
   }
 
-  async #loadJson({ url, method, headers, bodyText }) {
+  async #loadJson(request) {
+    const startedAt = this.now();
+    try {
+      const result = await this.#loadJsonInner(request);
+      const completedAt = this.now();
+      this.health.status = 'reachable';
+      this.health.lastAttemptAt = new Date(startedAt).toISOString();
+      this.health.lastSuccessAt = new Date(completedAt).toISOString();
+      this.health.lastErrorCode = null;
+      this.health.consecutiveFailures = 0;
+      this.health.lastLatencyMs = Math.max(0, completedAt - startedAt);
+      return result;
+    } catch (error) {
+      this.health.status = 'unreachable';
+      this.health.lastAttemptAt = new Date(startedAt).toISOString();
+      this.health.lastFailureAt = new Date(this.now()).toISOString();
+      this.health.lastErrorCode = typeof error?.code === 'string' ? error.code : 'unknown_error';
+      this.health.consecutiveFailures += 1;
+      this.health.lastLatencyMs = null;
+      throw error;
+    }
+  }
+
+  async #loadJsonInner({ url, method, headers, bodyText }) {
     let lastError;
 
     for (let attempt = 0; attempt <= this.retries; attempt += 1) {

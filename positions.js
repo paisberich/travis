@@ -55,17 +55,30 @@
   function metric(label, value) {
     const cell = el('div', 'position-metric');
     cell.appendChild(el('p', 'position-metric-label', label));
-    cell.appendChild(el('p', 'position-metric-value', orDash(value)));
+    const formatted = orDash(value);
+    const valueNode = el('p', 'position-metric-value', formatted);
+    if (formatted === '—') valueNode.classList.add('is-neutral');
+    cell.appendChild(valueNode);
     return cell;
   }
 
-  function block(label, value, { negative = false, muted = false } = {}) {
+  function block(label, value, { negative = false, positive = false, muted = false } = {}) {
     const wrap = el('div', 'pnl-block');
     wrap.appendChild(el('span', 'pnl-label', label));
-    const amount = el('span', 'pnl-value' + (muted ? ' is-muted' : ''), orDash(value));
+    const amount = el('span', 'pnl-value' + (muted ? ' is-muted' : ''), positive && typeof value === 'string' ? '+' + value : orDash(value));
     if (negative) amount.classList.add('is-negative');
+    else if (positive) amount.classList.add('is-positive');
+    else if (muted || value === null || value === '—') amount.classList.add('is-neutral');
     wrap.appendChild(amount);
     return wrap;
+  }
+
+  function pnlClassOptions(value) {
+    return {
+      negative: Number.isFinite(value) && value < 0,
+      positive: Number.isFinite(value) && value > 0,
+      muted: !Number.isFinite(value) || value === 0
+    };
   }
 
   /**
@@ -87,7 +100,7 @@
 
     const svg = document.createElementNS(SVG_NS, 'svg');
     svg.setAttribute('role', 'img');
-    svg.setAttribute('aria-label', 'Recorded paper price checkpoints');
+    svg.setAttribute('aria-label', 'Recorded paper price checkpoints; segments are green for rises, red for falls, and gray when unchanged');
     wrap.appendChild(svg);
     TS.buildLineChart(svg, points.map((point) => point.priceUsd), { width: 400, height: 80, gridLines: 2 });
 
@@ -141,14 +154,10 @@
     // The backend's own P&L figure, always labelled as paper money.
     const pnlRow = el('div', 'pnl-row');
     if (row.isOpen) {
-      pnlRow.appendChild(block('UNREALIZED P&L · PAPER', api.formatUsd(row.unrealizedPnlUsd), {
-        negative: row.unrealizedPnlUsd !== null && row.unrealizedPnlUsd < 0
-      }));
+      pnlRow.appendChild(block('UNREALIZED P&L · PAPER', api.formatUsd(row.unrealizedPnlUsd), pnlClassOptions(row.unrealizedPnlUsd)));
       pnlRow.appendChild(block('ENTRY FEE · PAPER', api.formatUsd(row.entryFeeUsd)));
     } else {
-      pnlRow.appendChild(block('REALIZED P&L · PAPER', api.formatUsd(row.realizedPnlUsd), {
-        negative: row.realizedPnlUsd !== null && row.realizedPnlUsd < 0
-      }));
+      pnlRow.appendChild(block('REALIZED P&L · PAPER', api.formatUsd(row.realizedPnlUsd), pnlClassOptions(row.realizedPnlUsd)));
       pnlRow.appendChild(block('EXIT REASON', row.exitReason ? row.exitReason.toUpperCase() : null, { muted: true }));
     }
     card.appendChild(pnlRow);

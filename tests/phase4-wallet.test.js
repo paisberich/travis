@@ -195,6 +195,9 @@ function bootWallet({ wallet = () => jsonResponse({ simulated: true, liveTrading
   const copied = [];
   const sandbox = {
     console,
+    setTimeout,
+    clearTimeout,
+    AbortController,
     document: {
       getElementById: (id) => elements.get(id) || null,
       createElement: (tagName) => createElement(tagName)

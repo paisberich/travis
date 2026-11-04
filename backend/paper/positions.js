@@ -167,14 +167,19 @@ function createPositionManager({
     return priceSource.validateObservation({ observation, tokenAddress, at });
   }
 
-  function openPosition({ decision, vector = null, candidate = null, at = now(), writeAudit = null } = {}) {
+  function openPosition({ decision, vector = null, candidate = null, entryObservation = null, at = now(), writeAudit = null } = {}) {
     if (!decision || typeof decision !== 'object') {
       throw new Error('A validated decision is required to open a paper position.');
     }
-    const entryPrice = Number(decision.proposedEntry ?? candidate?.market?.priceUsd);
-    const sizeUsd = Number(decision.proposedPositionSizeUsd ?? defaultPositionSizeUsd);
-    const liquidityUsd = vector?.features?.liquidityUsd ?? candidate?.market?.liquidityUsd ?? null;
     const tokenAddress = vector?.tokenAddress ?? candidate?.token?.address ?? null;
+    const trustedEntry = validatePriceObservation({ observation: entryObservation, tokenAddress, at });
+    if (!trustedEntry.ok) return { opened: false, reason: trustedEntry.code };
+    if (!Number.isFinite(trustedEntry.priceUsd) || trustedEntry.priceUsd <= 0) {
+      return { opened: false, reason: 'invalid_price' };
+    }
+    const entryPrice = trustedEntry.priceUsd;
+    const sizeUsd = Number(decision.proposedPositionSizeUsd ?? defaultPositionSizeUsd);
+    const liquidityUsd = trustedEntry.liquidityUsd ?? vector?.features?.liquidityUsd ?? candidate?.market?.liquidityUsd ?? null;
 
     // Risk-gate encapsulation: this function cannot open a position without a permitted,
     // executable BUY assessment from a risk engine.
@@ -187,9 +192,11 @@ function createPositionManager({
         liquidityUsd,
         baseSlippageBps: slippageBps + (Number(liquidityUsd) > 0 ? 0 : unknownDepthFallbackBps)
       });
+      const riskDecision = { ...decision, proposedEntry: trustedEntry.priceUsd };
+      const riskVector = { ...vector, trustedEntryPriceUsd: trustedEntry.priceUsd };
       const assessment = riskGate.assess({
-        decision,
-        vector,
+        decision: riskDecision,
+        vector: riskVector,
         slippageBps: quotedEntry.bps,
         estimatedDebitUsd: Number.isFinite(sizeUsd) ? sizeUsd * (1 + feeBps / 10_000) : null
       });

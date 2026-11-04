@@ -81,6 +81,7 @@ function schedulerFor({ config = enabledConfig(), timers = fakeTimers(), state =
   const scheduler = createAutonomyScheduler({
     config,
     timers,
+    autonomyPaused: false,
     operationalState: state,
     marketIntelligence: svc.marketIntelligence,
     intelligencePipeline: svc.intelligencePipeline,

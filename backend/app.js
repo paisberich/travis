@@ -43,7 +43,8 @@ const OPERATOR_PROTECTED_ROUTES = Object.freeze([
   'POST /api/intelligence/evaluate',
   'POST /api/paper/monitor',
   'POST /api/paper/positions/:positionId/close',
-  'POST /api/control/kill-switch'
+  'POST /api/control/kill-switch',
+  'POST /api/system/mode'
 ]);
 
 /** Constant-time comparison so a control token cannot be probed by timing. */
@@ -57,6 +58,7 @@ function controlTokenMatches(provided, expected) {
 
 function createApp(config = {}) {
   const app = express();
+  app.disable('x-powered-by');
   const logger = createLogger(config.logLevel || 'info');
 
   app.locals.config = config;
@@ -118,6 +120,22 @@ function createApp(config = {}) {
   app.locals.operationalState = operationalState;
   app.locals.operationalGate = operationalGate;
   app.locals.allowUnverifiedOperationalState = operationalGate.allowUnverifiedOperationalState === true;
+
+  /**
+   * Connectivity reported by the provider clients from completed requests, if available. The
+   * static startup snapshot remains the fallback for a pipeline assembled without provider
+   * clients (for example a fixture market service), so no response ever claims verified
+   * connectivity that was not measured.
+   */
+  function currentProviderHealth() {
+    try {
+      const service = app.locals.marketIntelligence;
+      if (service && typeof service.getProviderHealth === 'function') return service.getProviderHealth();
+    } catch {
+      // Fall through to the configured snapshot.
+    }
+    return app.locals.marketProviderHealth || { status: 'unverified', connectivity: 'unverified', providers: {} };
+  }
 
   /** True when the request arrived over TLS, directly or through a trusted proxy. */
   function isSecureRequest(req) {
@@ -262,7 +280,26 @@ function createApp(config = {}) {
     }
   }
 
-  app.use(express.json());
+  // Bounded request bodies and baseline security headers for every response, including parser
+  // failures. Framing headers are deliberately omitted: the Telegram Mini App may be embedded by
+  // Telegram, and a blanket DENY would break that documented surface.
+  const maxBodyBytes = Number.isFinite(Number(config.api?.maxBodyBytes)) && Number(config.api.maxBodyBytes) > 0
+    ? Number(config.api.maxBodyBytes)
+    : 100 * 1024;
+  app.use((req, res, next) => {
+    res.set('X-Content-Type-Options', 'nosniff');
+    res.set('X-Permitted-Cross-Domain-Policies', 'none');
+    res.set('Referrer-Policy', 'no-referrer');
+    res.set('Cross-Origin-Resource-Policy', 'same-origin');
+    res.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    if (req.path === '/api' || req.path.startsWith('/api/')) {
+      res.set('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
+      res.set('Cache-Control', 'no-store');
+    }
+    if (isSecureRequest(req)) res.set('Strict-Transport-Security', 'max-age=15552000');
+    next();
+  });
+  app.use(express.json({ limit: maxBodyBytes }));
 
   app.use((req, res, next) => {
     logger.info({ method: req.method, path: req.originalUrl }, 'incoming request');
@@ -293,12 +330,59 @@ function createApp(config = {}) {
     });
   });
 
+  // Liveness intentionally checks only that the HTTP process can answer a request. It does not
+  // claim that SQLite, providers, Telegram, or other optional capabilities are healthy.
   app.get('/api/health', (req, res) => {
     res.json({
       status: 'ok',
+      liveness: 'alive',
       name: 'TRYN',
       timestamp: new Date().toISOString(),
       phase: 3,
+      liveTradingEnabled: false
+    });
+  });
+
+  // Readiness is local and side-effect-free: required initialized dependencies are checked
+  // without making external provider/Telegram calls. Optional integrations are capabilities,
+  // not readiness gates, and explicitly say when configured but unverified.
+  app.get('/api/ready', (req, res) => {
+    const database = app.locals.db;
+    const intelligence = app.locals.intelligencePipeline;
+    let operational = null;
+    try {
+      operational = operationalState && typeof operationalState.status === 'function'
+        ? operationalState.status()
+        : null;
+    } catch {
+      operational = null;
+    }
+    let risk = null;
+    try { risk = intelligence?.getStatus?.().riskState ?? null; } catch { risk = null; }
+    let telegram = app.locals.telegramHealth || { status: 'unconfigured' };
+    let intelligenceStatus = null;
+    try { intelligenceStatus = intelligence?.getStatus?.() ?? null; } catch { intelligenceStatus = null; }
+    const operationalBypass = !operationalState
+      && config.allowUnverifiedOperationalState === true
+      && String(config.nodeEnv ?? process.env.NODE_ENV ?? '').toLowerCase() !== 'production';
+    const checks = {
+      database: Boolean(database && database.open !== false),
+      intelligence: Boolean(intelligenceStatus && intelligenceStatus.liveTradingEnabled === false
+        && intelligenceStatus.paperTradingOnly === true && intelligenceStatus.account?.simulated === true),
+      operationalState: operationalBypass || Boolean(operational && operational.available === true && operational.verified === true),
+      riskState: Boolean(risk && risk.stateVerified === true && risk.persistenceAvailable === true)
+    };
+    const ready = Object.values(checks).every(Boolean);
+    return res.status(ready ? 200 : 503).json({
+      status: ready ? 'ready' : 'not_ready',
+      ready,
+      checks,
+      optional: {
+        marketProvider: currentProviderHealth(),
+        telegram: telegram && ['unverified', 'configured', 'disabled', 'unconfigured'].includes(telegram.status)
+          ? { ...telegram, connectivity: telegram.connectivity || 'unverified' }
+          : { status: 'unverified', polling: false, connectivity: 'unverified' }
+      },
       liveTradingEnabled: false
     });
   });
@@ -315,25 +399,43 @@ function createApp(config = {}) {
 
   mountRead('readStatus', '/api/status', (req, res) => {
     const intelligence = app.locals.intelligencePipeline;
+    const marketProvider = currentProviderHealth();
+    const latestScanRun = (() => {
+      try { return app.locals.marketIntelligence?.getRecentScans?.(1)?.[0] ?? null; } catch { return null; }
+    })();
     res.json({
       systemMode: config.systemMode || 'PAPER',
       liveTradingEnabled: false,
       frontend: 'TRAVIS SCOTT',
       phase: 3,
       status: 'safe_mode',
-      autonomousMode: false,
+      autonomousMode: Boolean(app.locals.autonomy && app.locals.autonomy.enabled && app.locals.autonomy.running),
+      autonomy: app.locals.autonomy || { enabled: config.autonomy?.enabled === true, running: false, status: config.autonomy?.enabled === true ? 'not_started' : 'disabled' },
+      telegram: app.locals.telegramHealth || { status: 'unconfigured' },
       timestamp: new Date().toISOString(),
-      database: config.databaseUrl ? 'configured' : 'not-configured',
-      marketIntelligence: config.marketIntelligence ? 'available' : 'not-configured',
+      database: app.locals.db && app.locals.db.open !== false ? 'initialized' : 'unavailable',
+      marketIntelligence: marketProvider.status || 'unverified',
+      marketProvider,
+      latestScan: latestScanRun,
       intelligence: intelligence ? 'available' : 'not-configured',
       paperTrading: intelligence ? 'paper_only' : 'not-configured',
       monitoring: config.paper?.monitorEnabled === false ? 'disabled' : 'enabled',
       // The persisted operational state is independent of the kill switch and of the system mode:
       // OFF stops new work, it does not override the risk gate. `unavailable` means new work is
       // refused because the state could not be verified; it is never reported as ON or as OFF.
-      operational: operationalState ? (operationalState.isVerifiedOn() ? 'ON' : (operationalState.status().available ? 'OFF' : 'unavailable')) : 'unmanaged',
-      operationalControl: operationalState ? (operationalState.status().available ? 'available' : 'unavailable') : 'unmanaged',
+      operational: operationalState ? (operationalState.isVerifiedOn() ? 'ON' : (operationalState.status().available ? 'OFF' : 'unavailable')) : (config.allowUnverifiedOperationalState === true && String(config.nodeEnv ?? process.env.NODE_ENV ?? '').toLowerCase() !== 'production' ? 'UNMANAGED' : 'unavailable'),
+      operationalControl: operationalState ? (operationalState.status().available ? 'available' : 'unavailable') : (config.allowUnverifiedOperationalState === true && String(config.nodeEnv ?? process.env.NODE_ENV ?? '').toLowerCase() !== 'production' ? 'unmanaged' : 'unavailable'),
       operationalUpdatedAt: operationalState ? operationalState.get().updatedAt : null,
+      riskState: (() => {
+        try {
+          const state = intelligence?.getStatus?.().riskState;
+          return state && state.stateVerified === true && state.persistenceAvailable === true
+            ? { available: true, verified: true, killSwitch: state.killSwitch === true, reason: state.killSwitchReason ?? null }
+            : { available: false, verified: false, killSwitch: true, reason: 'risk_state_unavailable' };
+        } catch {
+          return { available: false, verified: false, killSwitch: true, reason: 'risk_state_unavailable' };
+        }
+      })(),
       sessions: sessionManager ? 'available' : 'not-configured',
       controlSurface: app.locals.operatorControl.enabled ? 'operator_token_required' : 'disabled',
       operatorControl: {
@@ -494,6 +596,24 @@ function createApp(config = {}) {
   });
 
   /**
+   * Read-only accounting reconciliation. Detects ledger, fill, position and journal
+   * inconsistencies without rewriting any historical record; the same check gates new paper
+   * entries inside the intelligence pipeline.
+   */
+  mountRead('readPaperReconciliation', '/api/paper/reconciliation', (req, res, next) => {
+    const intelligence = app.locals.intelligencePipeline;
+    if (!intelligence) return intelligenceUnavailable(res);
+    try {
+      const report = typeof intelligence.getAccountingIntegrity === 'function'
+        ? intelligence.getAccountingIntegrity()
+        : intelligence.reconcileAccounting();
+      return res.json({ simulated: true, liveTradingEnabled: false, ...report });
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  /**
    * Closes a paper position at a server-side trusted price.
    * Any client-supplied price is ignored: the exit price is resolved from recorded
    * observations, the latest scan or persisted snapshots, and a missing or stale price
@@ -578,8 +698,13 @@ function createApp(config = {}) {
     try {
       const state = intelligence.setKillSwitch(req.body.engaged, {
         reason: typeof req.body?.reason === 'string' && req.body.reason ? req.body.reason : null,
-        actor: 'operator'
+        actor: `operator:${req.operatorAuthority?.via || 'unknown'}`,
+        source: 'operator_api',
+        recover: req.body?.recovery === true
       });
+      if (state.ok === false) {
+        return res.status(503).json({ ...state, liveTradingEnabled: false });
+      }
       return res.json({ ...state, liveTradingEnabled: false });
     } catch (error) {
       return next(error);
@@ -871,12 +996,29 @@ function createApp(config = {}) {
 
   mountRead('readMarketStatus', '/api/market/status', (req, res) => {
     const service = app.locals.marketIntelligence;
+    const dexConfigured = Boolean(service?.providers?.dexScreener);
+    const heliusConfigured = Boolean(service?.providers?.helius?.enabled);
+    const providerHealth = currentProviderHealth();
+    const recentScans = (() => {
+      try { return service?.getRecentScans?.(20) ?? []; } catch { return []; }
+    })();
     res.json({
       phase: 3,
-      status: service ? 'available' : 'not-configured',
+      status: service ? 'configured' : 'not-configured',
       providers: {
-        dexscreener: Boolean(service),
-        helius: Boolean(service?.providers?.helius?.enabled)
+        dexscreener: dexConfigured,
+        helius: heliusConfigured
+      },
+      // Connectivity is measured from completed provider requests; `unverified` means no request
+      // has completed yet, not that the provider is healthy or that its data is zero.
+      verification: {
+        dexscreener: providerHealth.providers?.dexscreener?.connectivity ?? 'unverified',
+        helius: providerHealth.providers?.helius?.connectivity ?? 'unverified'
+      },
+      providerHealth,
+      scans: {
+        latest: recentScans[0] ?? null,
+        recent: recentScans
       },
       liveTradingEnabled: false
     });
@@ -897,7 +1039,7 @@ function createApp(config = {}) {
     }
 
     try {
-      const result = await scanner.scan();
+      const result = await scanner.scan({ source: 'api', actor: req.operatorAuthority?.via ?? 'operator' });
       return res.status(result.status === 'unavailable' ? 503 : 200).json(result);
     } catch (error) {
       return next(error);
@@ -913,6 +1055,22 @@ function createApp(config = {}) {
       });
     }
     return res.json(latestScan);
+  });
+
+  /** Durable scan-run history: requested, running, completed, failed or cancelled. */
+  mountRead('readMarketScans', '/api/market/scans', (req, res) => {
+    const service = app.locals.marketIntelligence;
+    if (!service || typeof service.getRecentScans !== 'function') {
+      return res.status(503).json({
+        error: 'market_intelligence_unavailable',
+        message: 'Market intelligence is not configured.'
+      });
+    }
+    const requestedLimit = Number(req.query.limit ?? 20);
+    return res.json({
+      scans: service.getRecentScans(Number.isFinite(requestedLimit) ? requestedLimit : 20),
+      liveTradingEnabled: false
+    });
   });
 
   app.get('/api/market/snapshots/:tokenAddress', (req, res, next) => {
@@ -1084,8 +1242,29 @@ function createApp(config = {}) {
   });
 
   app.use((error, req, res, next) => {
+    if (error?.type === 'entity.too.large' || error?.status === 413) {
+      return res.status(413).json({
+        error: 'payload_too_large',
+        message: `The request body exceeds the ${maxBodyBytes}-byte limit.`,
+        liveTradingEnabled: false
+      });
+    }
+    if (error?.type === 'entity.parse.failed' || (error instanceof SyntaxError && error?.status === 400)) {
+      return res.status(400).json({
+        error: 'invalid_json',
+        message: 'The request body is not valid JSON.',
+        liveTradingEnabled: false
+      });
+    }
+    if (error?.type === 'encoding.unsupported' || error?.status === 415) {
+      return res.status(415).json({
+        error: 'unsupported_encoding',
+        message: 'The request body encoding is not supported.',
+        liveTradingEnabled: false
+      });
+    }
     logger.error({ err: error.message, stack: error.stack }, 'Unhandled server error');
-    res.status(error.status || 500).json({
+    res.status(error.status >= 400 && error.status < 500 ? error.status : 500).json({
       error: 'internal_server_error',
       message: 'TRYN hit an unexpected error while processing the request.'
     });

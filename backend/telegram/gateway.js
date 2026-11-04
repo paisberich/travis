@@ -1,9 +1,7 @@
 /**
- * Telegram gateway (Phase 5, component 1) — the wiring layer between the read-only bot and the
- * already-verified backend services.
- *
- * Nothing here can mutate state: every command maps to an existing read-only accessor, and
- * unsupported data is reported as unavailable rather than invented.
+ * Telegram gateway — wiring between the allowlisted command bot and backend services.
+ * Reads use persisted state; the explicit operational controls call the existing backend
+ * operational-state, autonomy-state and risk/kill-switch authorities.
  *
  * Start-up is fail-closed and explicit opt-in:
  *   - TRYN_TELEGRAM_DRIVER=polling            (default "off")
@@ -12,6 +10,7 @@
  * A missing allowlist is a hard failure: no operator identity, no bot.
  */
 const { createTelegramBot } = require('./bot');
+const { createTelegramUpdateOffsetStore } = require('./update-offset-store');
 
 /**
  * Builds the bot's data sources from the real backend instances injected by `backend/index.js`.
@@ -34,6 +33,14 @@ function createBotDataSources({ operationalState = null, intelligencePipeline = 
         killSwitch: Boolean(pipeline && pipeline.killSwitch),
         systemMode: pipeline ? pipeline.systemMode : null
       };
+    } catch { return null; }
+  };
+  const riskState = () => {
+    try {
+      const status = intelligencePipeline && typeof intelligencePipeline.getStatus === 'function'
+        ? intelligencePipeline.getStatus()
+        : null;
+      return status?.riskState ?? null;
     } catch { return null; }
   };
   const recentDecisions = ({ limit = 5 } = {}) => {
@@ -90,7 +97,7 @@ function createBotDataSources({ operationalState = null, intelligencePipeline = 
       };
     } catch { return null; }
   };
-  return { systemOverview, recentDecisions, recentPositions, recentJournal, walletView, health };
+  return { systemOverview, riskState, recentDecisions, recentPositions, recentJournal, walletView, health };
 }
 
 /**
@@ -102,8 +109,13 @@ function createTelegramGateway({
   operationalState = null,
   intelligencePipeline = null,
   walletReader = null,
+  scheduler = null,
+  autonomyState = null,
   logger = null,
-  fetchImpl = globalThis.fetch
+  fetchImpl = globalThis.fetch,
+  offsetStore = null,
+  transportTimeoutMs,
+  now = Date.now
 } = {}) {
   const telegramConfig = {
     driver: appConfig?.telegram?.driver ?? 'off',
@@ -111,42 +123,85 @@ function createTelegramGateway({
     operatorChatIds: appConfig?.telegram?.operatorChatIds ?? []
   };
   const sources = createBotDataSources({ operationalState, intelligencePipeline, walletReader });
+  const controls = {
+    getOperationalState: () => operationalState?.get?.() ?? null,
+    setOperationalMode: (mode, options) => operationalState?.set?.(mode, options),
+    autonomyState: {
+      get: () => autonomyState?.get?.() ?? null,
+      set: (paused, options) => {
+        if (!autonomyState || !scheduler) throw new Error('autonomy_state_unavailable');
+        const state = autonomyState.set(paused, options);
+        scheduler.setAutonomyPaused(state.paused);
+        return state;
+      }
+    },
+    scheduler: scheduler ? {
+      get enabled() { return scheduler.enabled === true; },
+      get isRunning() { return scheduler.isRunning === true; },
+      get isAutonomyPaused() { return scheduler.isAutonomyPaused === true; },
+      get isRecoveryVerified() { return scheduler.isRecoveryVerified !== false; },
+      get isPersistenceAvailable() { return scheduler.isPersistenceAvailable; },
+      get lastRecoveredJobs() { return scheduler.lastRecoveredJobs || 0; },
+      get recentJobs() {
+        try { return scheduler.recentJobs ?? []; } catch { return []; }
+      }
+    } : null,
+    journal: intelligencePipeline?.journal ?? null,
+    risk: intelligencePipeline?.risk ?? null,
+    setKillSwitch: (engaged, options) => intelligencePipeline?.setKillSwitch?.(engaged, options),
+    now
+  };
   const bot = createTelegramBot({
     config: telegramConfig,
     data: sources,
+    controls,
     logger,
-    fetchImpl
+    fetchImpl,
+    offsetStore: offsetStore || (appConfig?.db ? createTelegramUpdateOffsetStore({ db: appConfig.db }) : null),
+    ...(Number.isFinite(transportTimeoutMs) ? { transportTimeoutMs } : {}),
+    now
   });
 
   let interval = null;
   let stopped = false;
+  let pollLoop = null;
+  let stopPromise = null;
 
   function startPolling() {
     if (!bot.started || stopped) {
       return { ok: false, reason: bot.startBlock || 'gateway_stopped' };
     }
-    // Bounded non-blocking heartbeat: pollCycle absorbs its own failures, so a timer tick
-    // cannot pile up unbounded polls behind a hanging request (one cycle at a time at most,
-    // enforced inside the bot's pollCycle/startPolling pair).
-    interval = setInterval(() => {
-      if (stopped) return;
-      bot.pollCycle({ wait: false }).then((result) => {
-        if (!result.ok && logger && typeof logger.warn === 'function') {
-          logger.warn({ reason: result.reason || 'poll_cycle_failed' }, 'telegram poll cycle failed');
+    if (interval) return { ok: false, reason: 'already_polling' };
+    // Keep polling false throughout asynchronous boundary initialization.
+    const startedPolling = bot.startPolling();
+    if (startedPolling && typeof startedPolling.then === 'function') {
+      pollLoop = startedPolling.then((result) => {
+        if (result?.ok && !stopped) {
+          interval = setInterval(() => {}, 60_000);
+          interval.unref?.();
         }
-      }).catch(() => {
-        if (logger && typeof logger.error === 'function') logger.error('telegram poll cycle failed unexpectedly');
+        return result;
       });
-    }, 1_000);
+      return pollLoop;
+    }
+    if (!startedPolling?.ok) return startedPolling || { ok: false, reason: 'polling_start_failed' };
+    interval = setInterval(() => {}, 60_000);
+    interval.unref?.();
+    pollLoop = startedPolling.loop || null;
     return { ok: true };
   }
 
   function stopPolling() {
+    if (stopPromise) return stopPromise;
     stopped = true;
     if (interval) { clearInterval(interval); interval = null; }
     // stop() aborts the active getUpdates request and resolves only after any received update
     // handlers have settled, so callers can safely close the shared database afterward.
-    return bot.stop('gateway stopped');
+    stopPromise = Promise.resolve(bot.stop('gateway stopped')).then(async (result) => {
+      if (pollLoop) await pollLoop;
+      return result;
+    });
+    return stopPromise;
   }
 
   return {
@@ -155,7 +210,19 @@ function createTelegramGateway({
     startPolling,
     stopPolling,
     drain: () => bot.drain(),
-    isPolling: () => Boolean(interval)
+    isPolling: () => Boolean(interval),
+    get status() {
+      return {
+        status: !bot.started
+          ? (bot.startBlock === 'driver_off' ? 'disabled' : 'unconfigured')
+          : (bot.isPolling() ? 'polling' : (bot.startBlock ? 'unconfigured' : 'configured')),
+        polling: Boolean(interval && bot.isPolling()),
+        connectivity: 'unverified',
+        offsetPersistenceAvailable: bot.offsetPersistenceAvailable,
+        boundaryInitialized: bot.boundaryInitialized,
+        reason: bot.startBlock || bot.stopReason || null
+      };
+    }
   };
 }
 

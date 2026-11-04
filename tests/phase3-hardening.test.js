@@ -12,7 +12,7 @@ const {
   createIntelligencePipeline,
   createPositionManager,
   createPriceSource,
-  createRiskEngine,
+  createRiskEngine: createPersistedRiskEngine,
   createRequestGuard,
   createDecisionService,
   createHeuristicProvider,
@@ -27,6 +27,12 @@ const {
   DEFAULT_MAX_GRACE_MS,
   OUTCOME_CHECKPOINTS_MINUTES
 } = require('../backend/intelligence');
+
+const { createVerifiedRiskStore } = require('./helpers/risk');
+
+function createRiskEngine(options = {}) {
+  return createPersistedRiskEngine({ ...options, store: options.store ?? createVerifiedRiskStore(options.killSwitch) });
+}
 
 const TOKEN_ADDRESS = 'So11111111111111111111111111111111111111112';
 const PAIR_ADDRESS = '11111111111111111111111111111111';
@@ -172,7 +178,11 @@ test('M-9: an exit with known pool depth charges measured impact, never zero', a
   await withDatabase((db) => {
     const priceSource = createPriceSource({ db, maxAgeMs: 3_600_000 });
     const manager = createPositionManager({ db, priceSource, riskGate: riskGateFor() });
-    const opened = manager.openPosition({ decision: decisionFixture(), vector: extractFeatures(makeCandidate()) });
+    const opened = manager.openPosition({
+      decision: decisionFixture(),
+      vector: extractFeatures(makeCandidate()),
+      entryObservation: observationFor(TOKEN_ADDRESS, 1, Date.now())
+    });
     assert.equal(opened.opened, true);
     const quantity = opened.fill.quantity;
 
@@ -199,7 +209,11 @@ test('M-9: a shallower exit pool always costs more than a deeper one at the same
     const vector = extractFeatures(makeCandidate());
 
     function exitAt(depthUsd) {
-      const opened = manager.openPosition({ decision: decisionFixture(), vector });
+      const opened = manager.openPosition({
+        decision: decisionFixture(),
+        vector,
+        entryObservation: observationFor(TOKEN_ADDRESS, 1, Date.now())
+      });
       assert.equal(opened.opened, true, `entry rejected: ${opened.reason}`);
       const closed = manager.closePosition(opened.position.id, {
         observation: observationFor(TOKEN_ADDRESS, 2, Date.now(), depthUsd),
@@ -237,7 +251,11 @@ test('M-9: an exit without pool depth charges the documented fallback instead of
   await withDatabase((db) => {
     const priceSource = createPriceSource({ db, maxAgeMs: 3_600_000 });
     const manager = createPositionManager({ db, priceSource, riskGate: riskGateFor() });
-    const opened = manager.openPosition({ decision: decisionFixture(), vector: extractFeatures(makeCandidate()) });
+    const opened = manager.openPosition({
+      decision: decisionFixture(),
+      vector: extractFeatures(makeCandidate()),
+      entryObservation: observationFor(TOKEN_ADDRESS, 1, Date.now())
+    });
     assert.equal(opened.opened, true);
 
     const closed = manager.closePosition(opened.position.id, {
@@ -262,7 +280,11 @@ test('M-9: a configured exit-depth policy rejects the exit instead of guessing',
       riskGate: riskGateFor(),
       requireExitLiquidity: true
     });
-    const opened = manager.openPosition({ decision: decisionFixture(), vector: extractFeatures(makeCandidate()) });
+    const opened = manager.openPosition({
+      decision: decisionFixture(),
+      vector: extractFeatures(makeCandidate()),
+      entryObservation: observationFor(TOKEN_ADDRESS, 1, Date.now())
+    });
     assert.equal(opened.opened, true);
 
     const refused = manager.closePosition(opened.position.id, {
@@ -320,7 +342,11 @@ test('M-9: a round trip at an unchanged price is never free', async () => {
   await withDatabase((db) => {
     const priceSource = createPriceSource({ db, maxAgeMs: 3_600_000 });
     const manager = createPositionManager({ db, priceSource, riskGate: riskGateFor() });
-    const opened = manager.openPosition({ decision: decisionFixture(), vector: extractFeatures(makeCandidate()) });
+    const opened = manager.openPosition({
+      decision: decisionFixture(),
+      vector: extractFeatures(makeCandidate()),
+      entryObservation: observationFor(TOKEN_ADDRESS, 1, Date.now())
+    });
     assert.equal(opened.opened, true);
 
     const closed = manager.closePosition(opened.position.id, {
@@ -837,7 +863,11 @@ test('L-14: a position manager without a risk gate cannot open a position at all
   await withDatabase((db) => {
     const priceSource = createPriceSource({ db, maxAgeMs: 3_600_000 });
     const manager = createPositionManager({ db, priceSource });
-    const attempt = manager.openPosition({ decision: decisionFixture(), vector: extractFeatures(makeCandidate()) });
+    const attempt = manager.openPosition({
+      decision: decisionFixture(),
+      vector: extractFeatures(makeCandidate()),
+      entryObservation: observationFor(TOKEN_ADDRESS, 1, Date.now())
+    });
 
     assert.equal(attempt.opened, false);
     assert.equal(attempt.reason, 'risk_gate_unavailable');
@@ -857,7 +887,11 @@ test('L-14: the manager refuses an entry the risk gate rejects', async () => {
       priceSource,
       riskGate: createRiskEngine({ systemMode: 'PAPER', killSwitch: true })
     });
-    const attempt = blocked.openPosition({ decision: decisionFixture(), vector: extractFeatures(makeCandidate()) });
+    const attempt = blocked.openPosition({
+      decision: decisionFixture(),
+      vector: extractFeatures(makeCandidate()),
+      entryObservation: observationFor(TOKEN_ADDRESS, 1, Date.now())
+    });
     assert.equal(attempt.opened, false);
     assert.equal(attempt.reason, 'risk_rejected');
     assert.equal(attempt.assessment.allowed, false);
@@ -867,7 +901,11 @@ test('L-14: the manager refuses an entry the risk gate rejects', async () => {
 
     // The refusal above is the gate: the identical input opens once the gate permits it.
     const permitted = createPositionManager({ db, priceSource, riskGate: riskGateFor() });
-    const opened = permitted.openPosition({ decision: decisionFixture(), vector: extractFeatures(makeCandidate()) });
+    const opened = permitted.openPosition({
+      decision: decisionFixture(),
+      vector: extractFeatures(makeCandidate()),
+      entryObservation: observationFor(TOKEN_ADDRESS, 1, Date.now())
+    });
     assert.equal(opened.opened, true);
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM paper_positions').get().n, 1);
   });

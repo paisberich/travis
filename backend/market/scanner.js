@@ -11,6 +11,7 @@ function createMarketScanner({
   dexScreener,
   helius = null,
   snapshotStore = null,
+  lifecycle = null,
   filters = DEFAULT_FILTERS,
   rankingWeights = DEFAULT_RANKING_WEIGHTS,
   maxEnrichmentTokens = 10,
@@ -169,13 +170,48 @@ function createMarketScanner({
     };
   }
 
-  function scan() {
+  /**
+   * Runs, or joins, the single in-flight discovery scan.
+   *
+   * A caller that joins an in-flight scan does not create a second lifecycle row: exactly one
+   * provider run and one durable record exist for the shared result. Lifecycle writes are
+   * fail-closed: if the run cannot be recorded or finalized, the scan rejects instead of being
+   * reported as a success without an audit record.
+   */
+  function scan({ source = 'api', actor = 'operator' } = {}) {
     if (activeScan) return activeScan;
+    let runId = null;
+    if (lifecycle) {
+      runId = lifecycle.begin({ source, requestedBy: actor, at: now() });
+      lifecycle.markStarted(runId, now());
+    }
     let current;
     current = runScan().then((result) => {
+      if (runId !== null) {
+        const status = result.status === 'unavailable' ? 'failed' : 'completed';
+        lifecycle.finish(runId, {
+          status,
+          at: now(),
+          discoveredCount: result.discoveredCount ?? null,
+          candidateCount: Array.isArray(result.candidates) ? result.candidates.length : 0,
+          rejectedCount: Array.isArray(result.rejected) ? result.rejected.length : 0,
+          warnings: result.warnings,
+          errorCode: status === 'failed' ? (result.warnings?.[0]?.code ?? 'scan_unavailable') : null
+        });
+        result.scanRunId = runId;
+      }
       latestScan = structuredClone(result);
       latestScanVersion += 1;
       return result;
+    }).catch((error) => {
+      if (runId !== null) {
+        try {
+          lifecycle.finish(runId, { status: 'failed', at: now(), errorCode: 'scan_error' });
+        } catch {
+          // The original scan failure is more useful than a secondary lifecycle failure.
+        }
+      }
+      throw error;
     }).finally(() => {
       if (activeScan === current) activeScan = null;
     });

@@ -1,23 +1,25 @@
 # TRYN
 
-TRYN is the technical backend for the TRAVIS SCOTT product. The existing vanilla HTML/CSS/JavaScript frontend remains a mock-data-only presentation layer. Phase 2 adds Solana market discovery, normalized market data, configurable screening, explainable ranking, snapshots, and deterministic data-quality anomaly signals. Phase 3 adds a deterministic feature layer, a schema-validated AI decision layer, an independent risk gate, and a simulated paper-trading engine with position, outcome and journal records.
+TRYN is the technical backend for the TRAVIS SCOTT product. The existing vanilla HTML/CSS/JavaScript frontend preserves mock-driven presentation surfaces while connected operator, signals, positions, trades, wallet, and settings views use backend data. Phase 2 adds Solana market discovery, normalized market data, configurable screening, explainable ranking, snapshots, and deterministic data-quality anomaly signals. Phase 3 adds a deterministic feature layer, a schema-validated AI decision layer, an independent risk gate, and a simulated paper-trading engine with position, outcome and journal records.
 
 ## Current status
 
-- Phase 1 foundation, Phase 2 market intelligence and Phase 3 decision/risk/paper trading are implemented.
+- Development and PAPER operations are documented as staged, evidence-based checklists in [`docs/live-readiness.md`](docs/live-readiness.md); this repository is **not live-ready**, and LIVE mode remains rejected.
+- Security boundaries and known limitations are in [`docs/security.md`](docs/security.md); local startup, readiness, controls, shutdown, and recovery guidance are in [`docs/operations.md`](docs/operations.md).
+- Foundation, market intelligence, decision/risk/PAPER trading, connected frontend views, fail-closed operator sessions, Telegram controls, and the opt-in PAPER scheduler are implemented and locally tested. Phase 5 external deployment checks remain unverified.
 - The scanner only prioritizes market-data candidates. Market ranking is not a trade signal.
 - The AI decision layer proposes `BUY`, `WAIT`, `REJECT` or `EXIT`. The independent risk engine decides whether a `BUY` is permitted and can reject it; the AI cannot override the risk engine.
 - Paper execution is simulated only. The system still has no wallet signing, no transaction broadcasting, no real order placement and no live trading.
-- `LIVE` remains rejected by configuration. The default mode is `PAPER`. A system in `OFF` rejects every action.
+- `LIVE` remains rejected by configuration. The default mode is `PAPER`. Operational `OFF` refuses new scans, evaluation cycles and paper entries; monitoring and trusted-price management of already-open paper positions remain available.
 - Every route that changes server state requires the operator credential `TRYN_CONTROL_TOKEN`. Without a configured token they are disabled (`503 control_disabled`); with one, a missing or wrong token is `401 unauthorized`. Read-only routes stay public.
 - The scanning and paper-trading workflow is controlled by a persisted operational state (`GET /api/system/mode`, `POST /api/system/mode`). A new installation starts `OFF`; OFF starts no new discovery scan and no new evaluation cycle, so no new paper position can be opened. Already-open paper positions stay open and fully accounted for. It is not the kill switch, and turning it ON never bypasses the risk gate or enables LIVE.
 - Paper exits can only happen at a server-side trusted price. A price supplied by an API caller is ignored, and a missing or stale price fails the close instead of closing at a made-up value.
 - Simulated paper capital is tracked as a local accounting number with a ledger. It is not real money and implies no custody, wallet or settlement.
-- The TRAVIS SCOTT frontend remains unchanged and is not connected to the backend.
+- The existing TRAVIS SCOTT visual identity is preserved. Selected control and data views are connected to backend APIs; the live market-watch presentation and home account/activity mock tiles remain simulated.
 
 ## Install and run
 
-Requires Node.js 18 or newer.
+Requires Node.js 22 or newer.
 
 ```sh
 npm ci
@@ -39,7 +41,7 @@ Tests use deterministic provider mocks and need no API keys or network access. T
 
 Copy `.env.example` to `.env`. `.env` and other `.env.*` files are ignored by Git; `.env.example` is intentionally tracked.
 
-`docs/configuration.md` is the complete reference: every environment variable with its default, which service each one belongs to, the operator-control contract, and the free-tier status of every provider. Runtime providers are chosen to allow a zero-cost local setup: the default decision provider is deterministic and offline, and market discovery needs no key. Railway Trial can provision a temporary service with a volume, but its one-time credit, account-specific egress, and time-limited volume retention do not guarantee 30 days of uninterrupted operation; see [`docs/railway-trial-setup.md`](docs/railway-trial-setup.md) and the broader [`docs/phase7-hosting-decision.md`](docs/phase7-hosting-decision.md).
+`docs/configuration.md` is the complete reference: every environment variable with its default, which service each one belongs to, the operator-control contract, and the free-tier status of every provider. Runtime providers are chosen to allow a zero-cost local setup: the default decision provider is deterministic and offline, and market discovery needs no key. No production hosting provider has been selected or verified; review [`docs/phase7-hosting-decision.md`](docs/phase7-hosting-decision.md) for provider-neutral runtime and persistence requirements. Historical Railway setup and diagnostic material is preserved under [`archive/railway/`](archive/railway/).
 
 `.env.example` is a partial template that predates Phase 3; `docs/configuration.md` is the authoritative and complete list, and the backend runs on its documented defaults when a variable is absent. Add secrets through the environment (Freebuff: Settings → Environment), not to that file.
 
@@ -59,6 +61,10 @@ Initial scanner filters are configurable and default to:
 - Pair age no greater than 1,440 minutes
 
 These are discovery filters, not trading rules.
+
+## Operations and readiness
+
+`docs/operations.md` explains local startup, side-effect-free health/readiness checks, authorized PAPER controls, graceful shutdown, and database recovery boundaries. `docs/security.md` records the current authorization, session, Telegram, provider, logging, and secret-handling boundaries. `docs/live-readiness.md` separates development, PAPER evaluation, and any future controlled live-evaluation proposal; its current status is **not live-ready**. The Oracle deployment material in `docs/deployment.md` remains proposal-only and does not authorize hosting or deployment.
 
 ## API and service interfaces
 
@@ -97,7 +103,7 @@ The same functionality is available to later backend phases through `createMarke
 
 ### Operator control boundary
 
-Every state-changing route is behind one operator credential, supplied as `TRYN_CONTROL_TOKEN` and sent in the `x-tryn-control-token` header:
+Every state-changing route is behind one operator credential, loaded from a private file outside the repository (`~/.config/tryn/operator-token`, or the absolute path in `TRYN_CONTROL_TOKEN_FILE`) or, for compatibility, from `TRYN_CONTROL_TOKEN`; a non-empty environment value takes precedence. The credential is sent in the `x-tryn-control-token` header (or exchanged for a browser session):
 
 - Not configured server-side: the route is disabled with `503 control_disabled`. An unauthenticated destructive surface never exists just because the environment is incomplete.
 - Configured, but the header is missing or wrong: `401 unauthorized`, recorded in the journal (never with the presented value).
@@ -139,7 +145,7 @@ Paper trading and pricing:
 - `TRYN_PAPER_POSITION_SIZE_USD` (25), `TRYN_PAPER_SLIPPAGE_BPS` (150 base spread), `TRYN_PAPER_FEE_BPS` (100).
 - `TRYN_PAPER_INITIAL_BALANCE_USD` (1000) seeds the simulated paper account, `TRYN_PAPER_PRICE_MAX_AGE_MS` (120000) is the maximum age of a trusted price, `TRYN_PAPER_MAX_POSITIONS_PER_CYCLE` (10) bounds one monitoring cycle and `TRYN_PAPER_TAKE_PROFIT_TARGET_INDEX` (0) selects which configured target closes a position. `TRYN_PAPER_MONITOR_ENABLED=false` disables monitoring entirely.
 - `TRYN_RISK_MIN_CASH_RESERVE_USD` (0) keeps a floor of simulated cash unused.
-- `TRYN_CONTROL_TOKEN` enables every state-changing route (`/api/scan`, `/api/intelligence/evaluate`, `/api/paper/monitor`, `/api/paper/positions/:id/close`, `/api/control/kill-switch`, `/api/system/mode`). Without it they all answer `503 control_disabled`, so no unauthenticated destructive control exists, and `/api/auth/session` cannot issue a browser session. Generate it locally (for example `openssl rand -hex 32`); it is not a provider credential and costs nothing.
+- A configured credential enables every state-changing route (`/api/scan`, `/api/intelligence/evaluate`, `/api/paper/monitor`, `/api/paper/positions/:id/close`, `/api/control/kill-switch`, `/api/system/mode`). Without one they all answer `503 control_disabled`, so no unauthenticated destructive control exists, and `/api/auth/session` cannot issue a browser session. Provision it with `node backend/auth/operator-credential.js bootstrap` (hidden input, atomic, private permissions) or the `TRYN_CONTROL_TOKEN` environment variable. It is not a provider credential and costs nothing. See `docs/wispbyte-deployment.md`.
 
 Exit execution and pool impact:
 
@@ -162,7 +168,7 @@ Each checkpoint owns an observation window `[dueAt, windowClosesAt]` with a grac
 
 The home-page power button is no longer local browser state. `GET /api/system/mode` returns the persisted state and `POST /api/system/mode` changes it. The frontend renders the state the server reports, shows a pending state while saving, updates the displayed state only after the server confirms, keeps the last confirmed state when a request fails, and reveals an operator-key form on `401`/`403`.
 
-- The state is persisted in SQLite (`system_metadata`, key `operational_state`) by migration `0006-phase4-operational-state`. A new or unrecorded installation starts `OFF`, and the recorded value is restored after a restart.
+- The state is persisted in SQLite (`system_metadata`, key `operational_state`) by migration `0006-phase4-operational-state`. A new or unrecorded installation starts `OFF`, and a persisted `ON` is reset to a verified `OFF` (audited as `restart_reset`) at every process start so a restart never resumes activity automatically.
 - ON means only that the scanning and paper-trading workflow may run. OFF prevents new discovery scans and new evaluation cycles, so no new paper position can be opened. OFF does not close, erase or re-price an already-open paper position: open positions stay open and fully accounted for, and monitoring or closing them at a trusted price remains available.
 - OFF is not the kill switch. The risk gate and the kill switch stay independent authorities and are never bypassed by turning the state ON. `LIVE` remains rejected by configuration.
 - Every authorized change appends an audit row to `operational_state_events` with the previous mode, the new mode, actor, source, reason and timestamp. No credential is recorded.
@@ -227,7 +233,8 @@ Paper capital is not real money. There is no wallet, custody or settlement, and 
 - The single evaluate budget measures wall-clock time only; a provider that never resolves is bounded by the budget check between candidates rather than by cancelling the in-flight request.
 - Anonymous `WAIT`/`REJECT` results still consume the minimum-interval window of the evaluate route.
 - Duplicate-signal state, the loss cooldown and the kill switch are durable; the in-memory duplicate map is hydrated on startup, so a restart is consistent but not transactional with an in-flight evaluation.
-- The autonomous paper scheduler is opt-in and per process. Monitoring can be scheduled while OFF/unverified, but new scans and evaluations require verified ON; providers and trusted prices can still be unavailable.
+- The autonomous paper scheduler is opt-in and per process. Monitoring can be scheduled while OFF/unverified, but new scans and evaluations require verified ON; providers and trusted prices can still be unavailable. Scheduler jobs and in-flight work are not persisted for resume after process restart; inspect persisted rows and the read-only accounting reconciliation after an interrupted operation.
+- Scheduler jobs and in-flight work are not persisted for resume after process restart; inspect persisted rows and the read-only accounting reconciliation after an interrupted operation.
 - Operator control is a single shared credential with no per-operator identity, scoping, rotation or lockout. Anyone holding the token has full control authority; Phase 4 replaces this with real identity.
 - The operator gate, like the evaluate guard, is per process and in memory: it protects one instance, and a refused attempt is journaled only when a pipeline (and therefore a journal) is available.
 - Operator control is still one shared credential, now with a browser session in front of it: there is no per-operator identity, scoping or rotation, and a session carries exactly the same authority as the credential itself.
@@ -259,19 +266,25 @@ Component 3 of Phase 4 (branch `feat/phase4-positions`) connects the existing Po
 
 Component 2 of Phase 4 (branch `feat/phase4-home-signals`) adds the INTELLIGENCE SIGNALS section to the existing home page and fills it from the already-verified read-only endpoint `GET /api/intelligence/decisions`, which returns the persisted `decision_records` and `risk_decisions` rows. One row is rendered per persisted decision record (`id`, `tokenAddress`, `decision`, `confidence`, `rationale`, `provider`, `model`, `createdAt`) with the newest recorded risk verdict for the same mint (`allowed`, `executable`, `failClosed`, `reasons`). Absent fields stay absent, the risk words shown are the recorded flags themselves, an empty result is distinguished from an unreadable backend, a malformed body is a third state, and no scan, evaluation, AI provider call or paper entry is triggered by reading the page. The section also states whether new signals can be generated, so stored history is never mistaken for live activity while OFF or while the operational state is unverified. No page, navigation entry, dependency, credential or paid service was added.
 
-Component 1 of Phase 4 (branch `feat/phase4-operational-state`) delivers the persisted operational state, its audit trail, the browser session boundary and same-origin asset serving, with the home power button reflecting the backend state. The rest of Phase 4 consumes the decision, risk, paper position and journal interfaces exposed by `createIntelligencePipeline()`, connects the remaining TRAVIS SCOTT pages to those read-only endpoints, and extends the operator boundary with per-operator identity, scoping and rotation plus Telegram and the orchestrator. Phase 4 must keep the risk engine as the decision authority, must not treat market ranking or AI output as an execution instruction, and must not enable LIVE mode.
+Phase 4 connects selected TRAVIS SCOTT pages to persisted read-only backend views and adds the persisted operational state, server-managed operator sessions, and same-origin asset serving. Phase 5 adds the allowlisted Telegram bot and read-only Mini App sessions. Phase 6 adds the opt-in PAPER scheduler, durable autonomy pause, Telegram operational controls, and read-only accounting reconciliation. Per-operator identity, role scoping, and credential rotation remain limitations. The risk engine remains the decision authority; no phase enables LIVE mode.
 
-## Phase 5 — read-only Telegram bot (component 1)
+## Phase 5 — Telegram bot (component 1; read and operational controls)
 
-Branch `feat/phase5-telegram-readonly`. Before this component the repository contained **no Telegram bot at all** — the only reference was the `TELEGRAM_BOT_TOKEN` secret key in the configuration. `backend/telegram/bot.js` is therefore the first bot implementation: a read-only, fail-closed, explicitly opted-in integration.
+The initial `feat/phase5-telegram-readonly` implementation was read-only and fail-closed. Batch 2 adds five allowlisted private-chat controls alongside those reads: `/on`, `/off`, `/pause`, `/resume`, and `/stop`.
 
 - **Startup is fail-closed.** The bot is inert unless all three are configured: `TRYN_TELEGRAM_DRIVER=polling`, `TELEGRAM_BOT_TOKEN` (server-side secret; never printed, never echoed into an error), and `TRYN_TELEGRAM_CHAT_IDS` (comma-separated numeric chat ids). A missing allowlist reports `operator_allowlist_missing` and nothing listens — there is no fallback identity and the reason string carries no value.
-- **Strictly read-only commands** (private chats on the allowlist only): `/start`, `/help`, `/status`, `/signals`, `/positions`, `/trades`, `/wallet`, `/health`. Every answer is labelled paper-only; there is no ON/OFF command, no trade command, and no module surface can sign, broadcast, open/close a position, write the journal or toggle the kill switch. Unauthorized or unknown input receives a generic refusal (rate-limited to one per chat per minute) with no system data and no interpretation of its content.
-- **Real data only.** Commands read the already-verified accessors only: `operationalState.describe()` for the persisted ON/OFF state, `intelligencePipeline.getStatus()` for the kill switch and session mode, `getRecentDecisions()` for persisted intelligence records, `positions.readonly.listPositions()` for persisted paper positions, `journal.getRecent()` for the paper journal and the wallet's verified view (`getWalletView()`) for the public address and SOL balance. An empty, malformed or unreachable source is reported as unavailable — never as a zero, and never as invented content. Reading `/status` cannot mutate anything (journal/row state verified unchanged by tests).
-- **Notifications are deliberately NOT implemented.** The pipeline produces decisions/journal entries only while an authorized evaluate/monitor call runs and exposes no reliable event bus, so a claim of event delivery would be a fabrication. Commands are the complete scope; push notifications are documented as follow-up. The bot also sends no unsolicited message, so restarts cannot duplicate notifications.
+- **Allowlisted controls only.** `/on` and `/off` use persisted operational state; `/pause` and `/resume` operate a separate persisted autonomy pause; `/stop` uses the same durable emergency kill switch as the risk engine. `/resume` never releases the kill switch. Every accepted or failed operation journals actor, action, timestamp and outcome; unauthorized chats and groups cannot mutate state. No control signs, broadcasts, or directly opens/closes a position.
+- **Real data only.** Read commands use the already-verified operational, pipeline, position, journal and wallet accessors. Empty or unavailable sources are reported honestly; bot credentials are not included in messages or journal payloads.
+- **Event notifications are not implemented.** Commands remain request-driven and the bot sends no unsolicited messages; no event delivery or notification reliability is claimed.
 - **Backend independence.** Polling is one cycle at a time, every transport failure is absorbed with bounded backoff (cap 30s) and never escalates, so `Telegram` can be down or misconfigured without affecting the analysis or monitoring cycle.
 
-Runtime keys: `TRYN_TELEGRAM_DRIVER` (default `off`), `TRYN_TELEGRAM_CHAT_IDS` (operator chat-id allowlist; required when the driver is `polling`), `TELEGRAM_BOT_TOKEN` (already documented). No dependency was added; the bot API client is a bounded `fetch` wrapper in the module itself. Phase 4 remains unchanged and PR #2 stays unmerged.
+Runtime keys: `TRYN_TELEGRAM_DRIVER` (default `off`), `TRYN_TELEGRAM_CHAT_IDS` (private operator chat-id allowlist; required when the driver is `polling`), and `TELEGRAM_BOT_TOKEN` (secret). Use `/scheduler` to inspect persistent job/recovery status. No dependency was added; the Bot API client uses a bounded `fetch` wrapper. Existing command, single-flight polling and shutdown behavior are covered by deterministic fake-transport tests; a real Telegram account has not been connected.
+
+## Phase 6 — PAPER lifecycle validation, reconciliation and Telegram controls
+
+Batch 2 adds `tests/phase3-lifecycle-reconciliation.test.js`, which drives the real scanner, decision pipeline, risk engine, position manager, trusted price observations, monitor and close services against migrated in-memory SQLite. It also adds `backend/paper/reconciliation.js` and `pipeline.reconcileAccounting()` as a read-only diagnostic. Reconciliation checks position/fill/ledger/journal references, quantities, simulated flags, cash balance and realized P&L against the persisted account semantics; schema-level unsupported fill-to-decision ids are reported explicitly. No reconciliation check repairs data.
+
+Migration `0008-phase6-telegram-controls` seeds a durable autonomy pause in the safe state. `/on` changes only operational PAPER permission, `/off` blocks new scans/evaluations, `/pause` persists an autonomy-only pause, `/resume` requires verified operational ON, PAPER mode, verified risk persistence and a released kill switch, and `/stop` requires a successful durable kill-switch write. `/on` never auto-resumes autonomy. Polling remains explicit opt-in and single-flight. Migration `0010-phase6-scheduler-jobs` records scheduled monitor/scan/evaluate runs; on startup any abandoned `running` task is marked `interrupted` and is never automatically replayed. `/scheduler` exposes bounded recent status.
 
 ## Phase 5 — Mini App initData validation and read-only sessions (component 2)
 
@@ -293,4 +306,4 @@ token (256 bits, returned exactly once) is stored as a SHA-256 digest only in `m
 request guard, and wrong signature, stale data and non-allowlisted identities all receive one
 generic `401 miniapp_session_denied`. The Mini App session is never operator authority: it cannot
 satisfy `requireOperator`, the operator token, browser operator sessions or CSRF, and no existing
-gate, read-only endpoint, Telegram command or dashboard behavior changed.
+gate, Mini App read endpoint or dashboard behavior changed.

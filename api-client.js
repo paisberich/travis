@@ -101,12 +101,16 @@
   async function request(path, options) {
     const opts = options || {};
     const fetchFn = resolveFetch();
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timeoutMs = Number.isFinite(opts.timeoutMs) ? Math.max(1, opts.timeoutMs) : 8_000;
+    let timeout = null;
     if (!fetchFn) {
       return { ok: false, status: 0, data: null, error: { code: 'fetch_unavailable', message: errorMessageFor('fetch_unavailable') } };
     }
 
     const headers = {};
     const init = { method: opts.method || 'GET', credentials: 'same-origin', headers };
+    if (controller) init.signal = controller.signal;
     if (opts.body !== undefined) {
       headers['content-type'] = 'application/json';
       init.body = JSON.stringify(opts.body);
@@ -116,29 +120,44 @@
     if (opts.csrf && csrfToken) headers[CSRF_HEADER] = csrfToken;
 
     let response;
+    let data = null;
     try {
-      response = await fetchFn(baseUrl() + path, init);
+      const fetchAndRead = (async () => {
+        const received = await fetchFn(baseUrl() + path, init);
+        let payload = null;
+        try {
+          const text = typeof received.text === 'function' ? await received.text() : '';
+          payload = text ? JSON.parse(text) : null;
+        } catch {
+          payload = null;
+        }
+        return { response: received, data: payload };
+      })();
+      const timedOut = new Promise((resolve, reject) => {
+        timeout = setTimeout(() => {
+          if (controller) controller.abort();
+          const error = new Error('Request timed out.');
+          error.name = 'TimeoutError';
+          reject(error);
+        }, timeoutMs);
+      });
+      const result = await Promise.race([fetchAndRead, timedOut]);
+      response = result.response;
+      data = result.data;
     } catch (error) {
-      // A transport failure gets the module's actionable message for the operator; the low-level
-      // cause is kept as `detail` so it is still diagnosable rather than swallowed.
+      const timedOut = error && (error.name === 'TimeoutError' || error.name === 'AbortError');
       return {
         ok: false,
         status: 0,
         data: null,
         error: {
-          code: 'network_error',
-          message: errorMessageFor('network_error'),
+          code: timedOut ? 'timeout' : 'network_error',
+          message: timedOut ? 'The request timed out. Retry when the backend is available.' : errorMessageFor('network_error'),
           detail: (error && error.message) || null
         }
       };
-    }
-
-    let data = null;
-    try {
-      const text = typeof response.text === 'function' ? await response.text() : '';
-      data = text ? JSON.parse(text) : null;
-    } catch {
-      data = null;
+    } finally {
+      if (timeout) clearTimeout(timeout);
     }
 
     const ok = response.status >= 200 && response.status < 300;
@@ -254,7 +273,25 @@
     return request('/api/version');
   }
 
-  /** Read-only market provider availability (booleans only; no URLs, no credentials). */
+  /** Read-only backend liveness and readiness reports. */
+  function getHealth() {
+    return request('/api/health');
+  }
+
+  function getReadiness() {
+    return request('/api/ready');
+  }
+
+  function getSystemStatus() {
+    return request('/api/status');
+  }
+
+  /** Latest completed scan, if one exists; this route never starts a scan. */
+  function getLatestScan() {
+    return request('/api/market/candidates');
+  }
+
+  /** Read-only market provider configuration and verification state. */
   function getMarketStatus() {
     return request('/api/market/status');
   }
@@ -1096,9 +1133,9 @@
     return { phase: 'loading', confirmedMode: null, pendingMode: null, message: null, needsAuth: false };
   }
 
-  /** Anything that is not ON is treated as OFF: an unknown state is never shown as running. */
+  /** Unknown values are not normalized to OFF: only a literal, verified mode is authoritative. */
   function normalizeMode(value) {
-    return String(value === undefined || value === null ? '' : value).trim().toUpperCase() === 'ON' ? 'ON' : 'OFF';
+    return value === 'ON' || value === 'OFF' ? value : null;
   }
 
   /**
@@ -1117,15 +1154,23 @@
         return { ...current, phase: 'loading', message: null };
 
       case 'LOAD_OK': {
-        const raw = event.mode;
-        const known = raw === 'ON' || raw === 'OFF';
+        const mode = normalizeMode(event.mode);
+        if (!mode) {
+          return {
+            ...current,
+            phase: 'error',
+            pendingMode: null,
+            needsAuth: false,
+            message: 'The backend returned an unverified system state.'
+          };
+        }
         return {
           ...current,
           phase: 'idle',
-          confirmedMode: normalizeMode(raw),
+          confirmedMode: mode,
           pendingMode: null,
           needsAuth: false,
-          message: known ? null : 'The backend reported "' + String(raw) + '" — treated as OFF.'
+          message: null
         };
       }
 
@@ -1139,19 +1184,30 @@
 
       case 'TOGGLE_REQUESTED': {
         const target = normalizeMode(event.target);
-        if (current.phase === 'saving' || current.phase === 'loading') return current;
+        if (current.phase === 'saving' || current.phase === 'loading' || !current.confirmedMode || !target) return current;
         if (current.confirmedMode === target) return current;
         return { ...current, phase: 'saving', pendingMode: target, message: null };
       }
 
-      case 'SAVE_OK':
+      case 'SAVE_OK': {
+        const mode = normalizeMode(event.mode);
+        if (!mode || mode !== current.pendingMode) {
+          return {
+            ...current,
+            phase: 'error',
+            pendingMode: null,
+            message: 'The backend returned an unverified or inconsistent system state.',
+            needsAuth: false
+          };
+        }
         return {
           phase: 'idle',
-          confirmedMode: normalizeMode(event.mode),
+          confirmedMode: mode,
           pendingMode: null,
           message: null,
           needsAuth: false
         };
+      }
 
       case 'SAVE_FAILED':
         // confirmedMode is deliberately carried over unchanged: no false success.
@@ -1200,6 +1256,10 @@
     getWallet,
     getIntelligenceStatus,
     getVersion,
+    getHealth,
+    getReadiness,
+    getSystemStatus,
+    getLatestScan,
     getMarketStatus,
     getSession,
     login,

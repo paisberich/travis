@@ -47,6 +47,7 @@ function makeCandidate({
     },
     provider: { source: 'dexscreener', cacheState: 'fresh' },
     dataQuality: { status: 'good', completeness: 100, freshnessMs: 0, issues: [] },
+    filter: { status: 'passed', passed: true, reasons: [] },
     enrichment: null,
     anomalies: [],
     filter: { status: 'passed', passed: true, reasons: [] },
