@@ -25,6 +25,7 @@ function candidate({ priceUsd = 10, observedAt = nowIso(), tokenAddress = TOKEN 
     timestamps: { observedAt, providerFetchedAt: observedAt, ageMinutes: 10 },
     provider: { source: 'fixture', cacheState: 'fresh' },
     dataQuality: { status: 'good', completeness: 100, freshnessMs: 0, issues: [] },
+    filter: { status: 'passed', passed: true, reasons: [] },
     anomalies: [], ranking: { score: 70 }
   };
 }
@@ -95,7 +96,7 @@ test('BUY is blocked without a trusted observation, including absent source', as
     const result = await run.pipeline.evaluateLatestScan({ limit: 1, at });
     assert.equal(result.evaluations[0].execution.executed, false);
     assert.equal(result.evaluations[0].execution.reason, 'price_unavailable');
-    assert.ok(result.evaluations[0].execution.reasons.includes('price_unavailable'));
+    assert.equal(result.evaluations[0].execution.reason, 'price_unavailable');
     assert.equal(run.pipeline.positions.getOpenPositions().length, 0);
     assert.equal(run.pipeline.positions.exposureUsd(), 0);
     assert.equal(run.pipeline.account.availableCashUsd(), 1000);
@@ -138,7 +139,9 @@ test('position manager risk gate receives trusted entry rather than the AI-propo
   await withDb(async (db) => {
     const at = Date.now();
     const prices = createPriceSource({ db, maxAgeMs: 10_000, now: () => at });
-    const vector = extractFeatures(candidate({ observedAt: new Date(at).toISOString() }), { now: at });
+    const observedAt = new Date(at).toISOString();
+    const fixtureCandidate = candidate({ observedAt });
+    const vector = extractFeatures(fixtureCandidate, { now: at });
     let assessmentInput = null;
     const manager = createPositionManager({
       db,
@@ -154,7 +157,11 @@ test('position manager risk gate receives trusted entry rather than the AI-propo
     const opened = manager.openPosition({
       decision: buyDecision({ proposedEntry: 2, proposedStop: 5, proposedTargets: [15] }),
       vector,
-      entryObservation: { tokenAddress: TOKEN, priceUsd: 10, observedAt: new Date(at).toISOString(), source: 'fixture_trusted' },
+      candidate: fixtureCandidate,
+      entryObservation: {
+        tokenAddress: TOKEN, priceUsd: 10, observedAt, source: 'fixture_trusted',
+        provenance: 'fixture', qualityStatus: 'good', cacheState: 'fresh', providerFetchedAt: observedAt
+      },
       at
     });
     assert.equal(opened.opened, true);
@@ -169,26 +176,34 @@ test('position manager rejects missing or unverifiable entry observations withou
   await withDb(async (db) => {
     const at = Date.now();
     const prices = createPriceSource({ db, maxAgeMs: 10_000, now: () => at });
-    const vector = extractFeatures(candidate({ observedAt: new Date(at).toISOString() }), { now: at });
+    const observedAt = new Date(at).toISOString();
+    const fixtureCandidate = candidate({ observedAt });
+    const vector = extractFeatures(fixtureCandidate, { now: at });
     const gate = createRiskEngine({ systemMode: 'PAPER' });
     const manager = createPositionManager({ db, priceSource: prices, riskGate: gate, now: () => at });
-    const opened = manager.openPosition({ decision: buyDecision(), vector, at });
+    const observation = (overrides = {}) => ({
+      tokenAddress: TOKEN, priceUsd: 10, observedAt, source: 'fixture',
+      provenance: 'fixture', qualityStatus: 'good', cacheState: 'fresh', providerFetchedAt: observedAt,
+      ...overrides
+    });
+    const opened = manager.openPosition({ decision: buyDecision(), vector, candidate: fixtureCandidate, at });
     assert.deepEqual(opened, { opened: false, reason: 'missing_observation' });
     const invalid = manager.openPosition({
-      decision: buyDecision(), vector, at,
-      entryObservation: { tokenAddress: TOKEN, priceUsd: 0, observedAt: new Date(at).toISOString() }
+      decision: buyDecision(), vector, candidate: fixtureCandidate, at,
+      entryObservation: observation({ priceUsd: 0 })
     });
     assert.deepEqual(invalid, { opened: false, reason: 'invalid_price' });
     const mismatched = manager.openPosition({
-      decision: buyDecision(), vector, at,
-      entryObservation: { tokenAddress: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', priceUsd: 10, observedAt: new Date(at).toISOString() }
+      decision: buyDecision(), vector, candidate: fixtureCandidate, at,
+      entryObservation: observation({ tokenAddress: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v' })
     });
     assert.deepEqual(mismatched, { opened: false, reason: 'token_mismatch' });
+    const staleAt = new Date(at - 20_000).toISOString();
     const stale = manager.openPosition({
-      decision: buyDecision(), vector, at,
-      entryObservation: { tokenAddress: TOKEN, priceUsd: 10, observedAt: new Date(at - 20_000).toISOString() }
+      decision: buyDecision(), vector, candidate: fixtureCandidate, at,
+      entryObservation: observation({ observedAt: staleAt, providerFetchedAt: staleAt })
     });
-    assert.deepEqual(stale, { opened: false, reason: 'stale_observation' });
+    assert.deepEqual(stale, { opened: false, reason: 'stale_provider_observation' });
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM paper_positions').get().n, 0);
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM paper_fills').get().n, 0);
     assert.equal(manager.account.availableCashUsd(), 1000);

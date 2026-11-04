@@ -8,7 +8,7 @@ The repository may be treated as development-ready for local engineering only wh
 
 - [ ] Node.js `>=22` dependencies install reproducibly with `npm ci`.
 - [ ] `npm test` passes, including deterministic unit, API, database, security, paper-lifecycle, scheduler, and Telegram-control tests.
-- [ ] Backend starts locally in safe configuration; `/api/health` reports liveness and `/api/ready` checks local dependencies.
+- [ ] Backend starts locally in safe configuration; `/api/health` reports process/database/state health and `/api/ready` checks local dependencies.
 - [ ] PAPER is the only accepted configured system mode; `LIVE` startup is rejected.
 - [ ] A new database starts operationally OFF; autonomy and Telegram polling default to disabled.
 - [ ] No private-key signing, transaction broadcasting, or real order placement exists in the examined code.

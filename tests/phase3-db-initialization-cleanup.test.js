@@ -83,7 +83,7 @@ test('normal migration runner handles an applied migration set without altering 
 test('normal in-memory initialization remains usable and closable', async () => {
   const db = await initializeDatabase(':memory:');
   assert.equal(db.open, true);
-  assert.equal(db.prepare("SELECT value FROM system_metadata WHERE key='schema_version'").get().value, '11');
+  assert.equal(db.prepare("SELECT value FROM system_metadata WHERE key='schema_version'").get().value, '13');
   db.close();
   assert.equal(db.open, false);
 });

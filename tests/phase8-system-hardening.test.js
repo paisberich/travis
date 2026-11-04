@@ -195,7 +195,7 @@ test('provider health is unverified until a request completes, then reachable or
 
 test('HTTP surface sets baseline security headers and never advertises Express', async () => {
   const app = buildApp();
-  const response = await request(app).get('/api/health');
+  const response = await request(app).get('/api');
   assert.equal(response.status, 200);
   assert.equal(response.headers['x-powered-by'], undefined);
   assert.equal(response.headers['x-content-type-options'], 'nosniff');
@@ -204,7 +204,7 @@ test('HTTP surface sets baseline security headers and never advertises Express',
   assert.match(response.headers['content-security-policy'], /default-src 'none'/);
   assert.equal(response.headers['cache-control'], 'no-store');
 
-  const secure = await request(app).get('/api/health').set('x-forwarded-proto', 'https');
+  const secure = await request(app).get('/api').set('x-forwarded-proto', 'https');
   assert.match(secure.headers['strict-transport-security'], /max-age=/);
 });
 

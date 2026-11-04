@@ -552,7 +552,8 @@ test('criterion 8: activating OFF leaves open paper positions untouched and bloc
     pipeline.priceSource.recordObservation({
       tokenAddress: TOKEN_ADDRESS,
       priceUsd: before.position.entryPrice,
-      observedAt: new Date(Date.now() + 500).toISOString(),
+      observedAt: new Date(Date.now() - 500).toISOString(),
+      providerFetchedAt: new Date(Date.now() - 500).toISOString(), qualityStatus: 'good', cacheState: 'fresh', provenance: 'criterion_8',
       source: 'criterion_8'
     });
     const monitored = await request(app)

@@ -17,8 +17,8 @@ Safe defaults are PAPER mode, autonomy disabled, Telegram polling disabled, a ne
 
 ## Health and state checks
 
-- `GET /api/health` checks process liveness only.
-- `GET /api/ready` checks local required dependencies (database, intelligence, verified operational state, and verified risk persistence) without making provider or Telegram network calls. A `503` means not ready; do not treat a liveness `200` as proof of readiness.
+- `GET /api/health` checks that the process answers, SQLite is queryable, and the persisted operational state is verified. A verified OFF is healthy; an unverifiable state or unreadable database is `503`. It does not check providers, Telegram or trading readiness.
+- `GET /api/ready` checks local required dependencies (database, intelligence, verified operational state, and verified risk persistence) without making provider or Telegram network calls. A `503` means not ready; do not treat a health `200` as proof of readiness.
 - `GET /api/status` reports operational state and whether optional capabilities are configured. Configured does not mean externally reachable or verified.
 - `GET /api/system/mode` reports whether the persisted operational state is verified ON/OFF or unknown. Unknown state refuses new scans/evaluations.
 - `GET /api/intelligence/status` reports PAPER-only status, risk-state verification, and kill-switch status.

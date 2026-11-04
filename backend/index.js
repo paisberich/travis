@@ -308,7 +308,9 @@ async function startServer({
   try {
   // Initialization happens inside the same startup guard as the dependent resources. The
   // initializer closes handles it opened on migration failure; db is assigned only on success.
-  db = await databaseInitializer(config.databaseUrl);
+  db = await databaseInitializer(config.databaseUrl, {
+    initialKillSwitchEngaged: config.risk?.killSwitch === true
+  });
   if (activeDatabaseHandles.has(db)) {
     ownsDatabaseHandle = false;
     throw new Error('Database handle is already owned by another running application instance.');

@@ -49,7 +49,8 @@ function createRiskEngine({
   const activeLimits = { ...DEFAULT_RISK_LIMITS, ...limits };
   const activePortfolio = { ...EMPTY_PORTFOLIO, ...(portfolio || {}) };
   let stateError = null;
-  let killSwitchEngaged = Boolean(killSwitch);
+  let configuredStop = Boolean(killSwitch);
+  let killSwitchEngaged = configuredStop;
   let activeKillSwitchReason = killSwitchReason ?? (killSwitchEngaged ? 'configured_at_startup' : null);
   let killSwitchStateVerified = Boolean(store);
   let persistenceAvailable = Boolean(store);
@@ -69,8 +70,26 @@ function createRiskEngine({
     try {
       const persistedKillSwitch = store.getKillSwitch();
       if (persistedKillSwitch) {
-        killSwitchEngaged = persistedKillSwitch.engaged;
-        activeKillSwitchReason = persistedKillSwitch.reason;
+        // A configured environment stop is additive until an explicit authorized release in this
+        // process; a persisted release cannot silently override `TRYN_RISK_KILL_SWITCH=true`.
+        // Persist the configured stop so verification, audit and restart behaviour all agree.
+        if (configuredStop && !persistedKillSwitch.engaged) {
+          const saved = store.setKillSwitch({
+            engaged: true,
+            reason: 'configured_at_startup',
+            actor: 'config',
+            source: 'configuration',
+            at: now()
+          });
+          if (!saved || saved.persisted === false) throw new Error('Configured kill-switch state was not durably written.');
+          killSwitchEngaged = true;
+          activeKillSwitchReason = 'configured_at_startup';
+        } else {
+          killSwitchEngaged = persistedKillSwitch.engaged || configuredStop;
+          activeKillSwitchReason = persistedKillSwitch.engaged
+            ? persistedKillSwitch.reason
+            : (configuredStop ? 'configured_at_startup' : persistedKillSwitch.reason);
+        }
       } else {
         throw new Error('Persisted kill-switch state is missing or unavailable.');
       }
@@ -378,6 +397,7 @@ function createRiskEngine({
           : store.setKillSwitch({ engaged: requestedState, reason: requestedReason, actor, source, at });
         if (!saved || saved.persisted === false) throw new Error('Kill-switch state was not durably written.');
         killSwitchEngaged = requestedState;
+        if (!requestedState) configuredStop = false;
         activeKillSwitchReason = requestedReason;
         killSwitchStateVerified = true;
         persistenceAvailable = true;

@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const Database = require('better-sqlite3');
 
-const CURRENT_SCHEMA_VERSION = '11';
+const CURRENT_SCHEMA_VERSION = '13';
 
 /**
  * Ordered, additive migrations.
@@ -310,7 +310,79 @@ const MIGRATIONS = [
     ]
   },
   {
-    id: '0008-phase6-telegram-controls',
+    id: '0008-phase9-paper-cycle',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS paper_orders (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        position_id INTEGER,
+        decision_record_id INTEGER,
+        token_address TEXT,
+        side TEXT NOT NULL CHECK (side IN ('buy', 'sell')),
+        simulated INTEGER NOT NULL DEFAULT 1 CHECK (simulated = 1),
+        status TEXT NOT NULL CHECK (status IN ('filled')),
+        requested_quantity REAL NOT NULL,
+        filled_quantity REAL NOT NULL,
+        reference_price_usd REAL,
+        fill_price_usd REAL NOT NULL,
+        fee_usd REAL NOT NULL,
+        origin TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        idempotency_key TEXT,
+        closes_position INTEGER
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_paper_orders_position ON paper_orders(position_id, id)`,
+      `CREATE INDEX IF NOT EXISTS idx_paper_orders_decision ON paper_orders(decision_record_id, id)`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_paper_orders_idempotency_key
+        ON paper_orders(idempotency_key) WHERE idempotency_key IS NOT NULL`,
+      (db) => addColumnIfMissing(db, 'paper_fills', 'order_id', 'INTEGER'),
+      (db) => addColumnIfMissing(db, 'paper_positions', 'remaining_quantity', 'REAL'),
+      `UPDATE paper_positions SET remaining_quantity = CASE WHEN status = 'closed' THEN 0 ELSE quantity END
+        WHERE remaining_quantity IS NULL`,
+      (db) => {
+        const legacyFills = db.prepare(`SELECT id, position_id, token_address, side, simulated,
+          quantity, reference_price_usd, price_usd, fee_usd, executed_at
+          FROM paper_fills WHERE order_id IS NULL AND simulated = 1 AND side IN ('buy', 'sell') ORDER BY id`).all();
+        const insert = db.prepare(`INSERT INTO paper_orders (
+          position_id, decision_record_id, token_address, side, simulated, status,
+          requested_quantity, filled_quantity, reference_price_usd, fill_price_usd,
+          fee_usd, origin, created_at
+        ) VALUES (@positionId, NULL, @tokenAddress, @side, 1, 'filled', @quantity, @quantity,
+          @referencePriceUsd, @fillPriceUsd, @feeUsd, 'legacy_migration', @createdAt)`);
+        const link = db.prepare('UPDATE paper_fills SET order_id = ? WHERE id = ? AND order_id IS NULL');
+        for (const fill of legacyFills) {
+          const order = insert.run({
+            positionId: fill.position_id, tokenAddress: fill.token_address, side: fill.side,
+            quantity: fill.quantity, referencePriceUsd: fill.reference_price_usd,
+            fillPriceUsd: fill.price_usd, feeUsd: fill.fee_usd, createdAt: fill.executed_at
+          });
+          link.run(Number(order.lastInsertRowid), fill.id);
+        }
+      },
+      `CREATE TABLE IF NOT EXISTS risk_state_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        previous_engaged INTEGER,
+        engaged INTEGER NOT NULL CHECK (engaged IN (0, 1)),
+        reason TEXT,
+        actor TEXT NOT NULL,
+        source TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_risk_state_events_created ON risk_state_events(created_at DESC)`,
+      `INSERT OR IGNORE INTO system_metadata (key, value) VALUES ('risk_state_bootstrap', 'initialized')`,
+      `INSERT OR IGNORE INTO system_metadata (key, value) VALUES ('risk_state_bootstrap_origin', 'existing')`
+    ]
+  },
+  {
+    id: '0009-trusted-observation-provenance',
+    statements: [
+      (db) => addColumnIfMissing(db, 'market_observations', 'provider_fetched_at', 'TEXT'),
+      (db) => addColumnIfMissing(db, 'market_observations', 'quality_status', 'TEXT'),
+      (db) => addColumnIfMissing(db, 'market_observations', 'cache_state', 'TEXT'),
+      (db) => addColumnIfMissing(db, 'market_observations', 'provenance', 'TEXT')
+    ]
+  },
+  {
+    id: '0010-phase6-telegram-controls',
     statements: [
       `CREATE TABLE IF NOT EXISTS autonomy_state_events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -326,7 +398,7 @@ const MIGRATIONS = [
     ]
   },
   {
-    id: '0009-phase6-risk-state-audit',
+    id: '0011-phase6-risk-state-audit',
     statements: [
       `CREATE TABLE IF NOT EXISTS risk_state_events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -339,14 +411,12 @@ const MIGRATIONS = [
       )`,
       `CREATE INDEX IF NOT EXISTS idx_risk_state_events_created
         ON risk_state_events(created_at DESC)`,
-      // Existing databases are initialized, not fresh. A pending marker inserted before
-      // migrations on a truly empty database is preserved for its explicit bootstrap step.
       `INSERT OR IGNORE INTO system_metadata (key, value) VALUES ('risk_state_bootstrap', 'initialized')`,
-      `INSERT OR IGNORE INTO system_metadata (key, value) VALUES ('risk_state_bootstrap_origin', 'existing')`,
+      `INSERT OR IGNORE INTO system_metadata (key, value) VALUES ('risk_state_bootstrap_origin', 'existing')`
     ]
   },
   {
-    id: '0010-phase6-scheduler-jobs',
+    id: '0012-phase6-scheduler-jobs',
     statements: [
       `CREATE TABLE IF NOT EXISTS scheduler_jobs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -363,10 +433,8 @@ const MIGRATIONS = [
     ]
   },
   {
-    id: '0011-phase8-scan-lifecycle',
+    id: '0013-phase8-scan-lifecycle',
     statements: [
-      // One durable row per discovery run. Counts and stable warning codes only; no provider
-      // payloads, token addresses or credentials are copied here.
       `CREATE TABLE IF NOT EXISTS market_scan_runs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         status TEXT NOT NULL CHECK (status IN ('requested', 'running', 'completed', 'failed', 'cancelled')),
@@ -471,12 +539,15 @@ function runMigrations(db, { migrations = MIGRATIONS, schemaVersion = CURRENT_SC
   return { applied: appliedNow, pending: migrations.filter((m) => !applied.has(m.id)).length - appliedNow.length };
 }
 
-async function initializeDatabase(databaseUrl = './data/tryn.db', {
-  now = Date.now,
-  initialKillSwitchEngaged = false,
-  migrations = MIGRATIONS,
-  databaseFactory = (filename) => new Database(filename)
-} = {}) {
+async function initializeDatabase(
+  databaseUrl = './data/tryn.db',
+  {
+    now = Date.now,
+    initialKillSwitchEngaged = false,
+    migrations = MIGRATIONS,
+    databaseFactory = (filename) => new Database(filename)
+  } = {}
+) {
   const isMemoryDatabase = databaseUrl === ':memory:';
   const resolvedPath = isMemoryDatabase
     ? databaseUrl
@@ -494,8 +565,8 @@ async function initializeDatabase(databaseUrl = './data/tryn.db', {
     db.pragma('foreign_keys = ON');
 
     if (freshDatabase) {
-      // Record bootstrap intent before migrations. If initialization crashes partway through,
-      // the next startup can resume only this explicitly started fresh-database bootstrap.
+      // Record bootstrap intent before migrations so a crash partway through can resume only this
+      // explicitly started fresh-database bootstrap.
       db.exec(`CREATE TABLE IF NOT EXISTS system_metadata (
         key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
       )`);
@@ -515,30 +586,35 @@ async function initializeDatabase(databaseUrl = './data/tryn.db', {
       || stateRows.length > 1) {
       throw new Error('Risk-state initialization marker is missing or malformed.');
     }
-    if (bootstrap.value === 'pending' && bootstrapOrigin.value === 'pending_fresh' && stateRows.length === 0) {
+
+    const writeInitialState = (engaged, reason, actor, source) => {
       const initializedAt = new Date(now()).toISOString();
-      const initializeRiskState = db.transaction(() => {
-        const value = JSON.stringify({
-          engaged: Boolean(initialKillSwitchEngaged),
-          reason: initialKillSwitchEngaged ? 'configured_at_startup' : null,
-          actor: initialKillSwitchEngaged ? 'config' : 'database_initialization'
-        });
+      db.transaction(() => {
         db.prepare(`INSERT INTO risk_state (key, value, updated_at) VALUES ('kill_switch', ?, ?)`)
-          .run(value, initializedAt);
+          .run(JSON.stringify({ engaged, reason, actor }), initializedAt);
         db.prepare(`INSERT INTO risk_state_events
           (previous_engaged, engaged, reason, actor, source, created_at)
-          VALUES (NULL, ?, ?, ?, 'database_initialization', ?)`).run(
-          Number(Boolean(initialKillSwitchEngaged)),
-          initialKillSwitchEngaged ? 'configured_at_startup' : null,
-          initialKillSwitchEngaged ? 'config' : 'database_initialization',
-          initializedAt
-        );
+          VALUES (NULL, ?, ?, ?, ?, ?)`).run(Number(engaged), reason, actor, source, initializedAt);
         db.prepare(`UPDATE system_metadata SET value = 'initialized', updated_at = ?
           WHERE key = 'risk_state_bootstrap' AND value = 'pending'`).run(initializedAt);
         db.prepare(`UPDATE system_metadata SET value = 'initialized', updated_at = ?
           WHERE key = 'risk_state_bootstrap_origin' AND value = 'pending_fresh'`).run(initializedAt);
-      });
-      initializeRiskState();
+      })();
+    };
+
+    if (bootstrap.value === 'pending' && bootstrapOrigin.value === 'pending_fresh' && stateRows.length === 0) {
+      writeInitialState(
+        Boolean(initialKillSwitchEngaged),
+        initialKillSwitchEngaged ? 'configured_at_startup' : null,
+        initialKillSwitchEngaged ? 'config' : 'database_initialization',
+        'database_initialization'
+      );
+    } else if (!stateRows.length && bootstrap.value === 'initialized' && bootstrapOrigin.value === 'existing') {
+      // A database created by a revision that recorded the bootstrap marker without the state row.
+      // Recover fail-closed with an engaged emergency stop; it is never silently released.
+      writeInitialState(true, 'missing_state_recovery', 'database_initialization', 'database_recovery');
+      db.prepare(`UPDATE system_metadata SET value = 'initialized', updated_at = CURRENT_TIMESTAMP
+        WHERE key = 'risk_state_bootstrap' AND value = 'pending'`).run();
     } else if (bootstrap.value === 'pending' && stateRows.length === 1) {
       // A prior fresh bootstrap committed its state row but crashed before changing the marker.
       // Validate the committed row; never overwrite it from current process defaults.

@@ -18,7 +18,7 @@ const {
   normalizeOperationalMode,
   createOperationalGate
 } = require('./system/operational-state');
-const { resolveFrontendAsset } = require('./frontend/assets');
+const { resolveFrontendAsset, FRONTEND_ROOT } = require('./frontend/assets');
 const { createWalletReader } = require('./wallet/view');
 const { verifyInitData, MAX_INIT_DATA_LENGTH } = require('./telegram/miniapp-auth');
 const { createMiniAppSessionStore, normalizeOperatorIds } = require('./telegram/miniapp-session');
@@ -122,10 +122,9 @@ function createApp(config = {}) {
   app.locals.allowUnverifiedOperationalState = operationalGate.allowUnverifiedOperationalState === true;
 
   /**
-   * Connectivity reported by the provider clients from completed requests, if available. The
-   * static startup snapshot remains the fallback for a pipeline assembled without provider
-   * clients (for example a fixture market service), so no response ever claims verified
-   * connectivity that was not measured.
+   * Connectivity is derived from completed provider requests when the market service supports it.
+   * The configured startup snapshot remains the fallback, so a response never claims measured
+   * connectivity that was not observed.
    */
   function currentProviderHealth() {
     try {
@@ -330,24 +329,36 @@ function createApp(config = {}) {
     });
   });
 
-  // Liveness intentionally checks only that the HTTP process can answer a request. It does not
-  // claim that SQLite, providers, Telegram, or other optional capabilities are healthy.
+  // Minimal dependency health: the process can answer, SQLite is queryable and the persisted
+  // operational state is verified. It deliberately does not claim provider, Telegram or trading
+  // readiness; `/api/ready` is the fuller local readiness gate. A 200 never implies safe trading.
   app.get('/api/health', (req, res) => {
-    res.json({
-      status: 'ok',
-      liveness: 'alive',
+    const checks = { database: 'unavailable', operationalState: 'unavailable' };
+    try {
+      if (app.locals.db?.prepare('SELECT 1 AS ready').get()?.ready === 1) checks.database = 'ok';
+    } catch {
+      // Fail closed without exposing database errors or configuration.
+    }
+    try {
+      const state = app.locals.operationalState?.status();
+      if (state?.available === true && state?.verified === true) checks.operationalState = 'ok';
+    } catch {
+      // An unverifiable persisted OFF/ON state is not a healthy state.
+    }
+
+    const healthy = Object.values(checks).every((check) => check === 'ok');
+    return res.status(healthy ? 200 : 503).json({
+      status: healthy ? 'ok' : 'unavailable',
       name: 'TRYN',
       timestamp: new Date().toISOString(),
       phase: 3,
+      checks,
       liveTradingEnabled: false
     });
   });
 
-  // Readiness is local and side-effect-free: required initialized dependencies are checked
-  // without making external provider/Telegram calls. Optional integrations are capabilities,
-  // not readiness gates, and explicitly say when configured but unverified.
+  // Local, side-effect-free readiness: required dependencies only, no provider or Telegram call.
   app.get('/api/ready', (req, res) => {
-    const database = app.locals.db;
     const intelligence = app.locals.intelligencePipeline;
     let operational = null;
     try {
@@ -359,14 +370,13 @@ function createApp(config = {}) {
     }
     let risk = null;
     try { risk = intelligence?.getStatus?.().riskState ?? null; } catch { risk = null; }
-    let telegram = app.locals.telegramHealth || { status: 'unconfigured' };
     let intelligenceStatus = null;
     try { intelligenceStatus = intelligence?.getStatus?.() ?? null; } catch { intelligenceStatus = null; }
     const operationalBypass = !operationalState
       && config.allowUnverifiedOperationalState === true
       && String(config.nodeEnv ?? process.env.NODE_ENV ?? '').toLowerCase() !== 'production';
     const checks = {
-      database: Boolean(database && database.open !== false),
+      database: Boolean(app.locals.db && app.locals.db.open !== false),
       intelligence: Boolean(intelligenceStatus && intelligenceStatus.liveTradingEnabled === false
         && intelligenceStatus.paperTradingOnly === true && intelligenceStatus.account?.simulated === true),
       operationalState: operationalBypass || Boolean(operational && operational.available === true && operational.verified === true),
@@ -379,9 +389,7 @@ function createApp(config = {}) {
       checks,
       optional: {
         marketProvider: currentProviderHealth(),
-        telegram: telegram && ['unverified', 'configured', 'disabled', 'unconfigured'].includes(telegram.status)
-          ? { ...telegram, connectivity: telegram.connectivity || 'unverified' }
-          : { status: 'unverified', polling: false, connectivity: 'unverified' }
+        telegram: app.locals.telegramHealth || { status: 'unconfigured', connectivity: 'unverified' }
       },
       liveTradingEnabled: false
     });
@@ -596,9 +604,8 @@ function createApp(config = {}) {
   });
 
   /**
-   * Read-only accounting reconciliation. Detects ledger, fill, position and journal
-   * inconsistencies without rewriting any historical record; the same check gates new paper
-   * entries inside the intelligence pipeline.
+   * Read-only accounting reconciliation. The same check gates new paper entries inside the
+   * intelligence pipeline; inconsistent records block new exposure and are never rewritten.
    */
   mountRead('readPaperReconciliation', '/api/paper/reconciliation', (req, res, next) => {
     const intelligence = app.locals.intelligencePipeline;
@@ -627,11 +634,28 @@ function createApp(config = {}) {
       return res.status(400).json({ error: 'invalid_position_id', message: 'A numeric paper position id is required.' });
     }
 
+    const quantity = req.body?.quantity === undefined ? null : Number(req.body.quantity);
+    if (quantity !== null && (!Number.isFinite(quantity) || quantity <= 0)) {
+      return res.status(400).json({ error: 'invalid_close_quantity', message: 'quantity must be a positive finite number.', simulated: true });
+    }
+    const idempotencyKey = req.get('idempotency-key') ?? null;
+    if (idempotencyKey !== null && (typeof idempotencyKey !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(idempotencyKey))) {
+      return res.status(400).json({ error: 'invalid_idempotency_key', message: 'A valid Idempotency-Key header is required.', simulated: true });
+    }
+
     try {
       const result = intelligence.closeAtTrustedPrice(positionId, {
-        reason: typeof req.body?.reason === 'string' && req.body.reason ? req.body.reason : 'manual_paper_close'
+        reason: typeof req.body?.reason === 'string' && req.body.reason ? req.body.reason : 'manual_paper_close',
+        quantity,
+        idempotencyKey
       });
+      if (!result.closed && (result.partial || result.idempotent)) {
+        return res.json({ simulated: true, liveTradingEnabled: false, ...result });
+      }
       if (!result.closed) {
+        if (['idempotency_key_required', 'idempotency_key_conflict', 'invalid_idempotency_key'].includes(result.reason)) {
+          return res.status(409).json({ error: result.reason, message: 'A stable, unique idempotency key is required for partial close retries.', simulated: true });
+        }
         if (result.reason === 'position_not_found') {
           return res.status(404).json({ error: result.reason, message: 'No paper position exists for that id.', simulated: true });
         }
@@ -996,8 +1020,6 @@ function createApp(config = {}) {
 
   mountRead('readMarketStatus', '/api/market/status', (req, res) => {
     const service = app.locals.marketIntelligence;
-    const dexConfigured = Boolean(service?.providers?.dexScreener);
-    const heliusConfigured = Boolean(service?.providers?.helius?.enabled);
     const providerHealth = currentProviderHealth();
     const recentScans = (() => {
       try { return service?.getRecentScans?.(20) ?? []; } catch { return []; }
@@ -1006,20 +1028,15 @@ function createApp(config = {}) {
       phase: 3,
       status: service ? 'configured' : 'not-configured',
       providers: {
-        dexscreener: dexConfigured,
-        helius: heliusConfigured
+        dexscreener: Boolean(service),
+        helius: Boolean(service?.providers?.helius?.enabled)
       },
-      // Connectivity is measured from completed provider requests; `unverified` means no request
-      // has completed yet, not that the provider is healthy or that its data is zero.
       verification: {
         dexscreener: providerHealth.providers?.dexscreener?.connectivity ?? 'unverified',
         helius: providerHealth.providers?.helius?.connectivity ?? 'unverified'
       },
       providerHealth,
-      scans: {
-        latest: recentScans[0] ?? null,
-        recent: recentScans
-      },
+      scans: { latest: recentScans[0] ?? null, recent: recentScans },
       liveTradingEnabled: false
     });
   });
@@ -1229,7 +1246,7 @@ function createApp(config = {}) {
       res.set('X-Content-Type-Options', 'nosniff');
       res.type(asset.contentType);
       if (!asset.cacheable) res.set('Cache-Control', 'no-cache');
-      return res.sendFile(asset.absolute, (error) => (error ? next(error) : undefined));
+      return res.sendFile(asset.file, { root: FRONTEND_ROOT }, (error) => (error ? next(error) : undefined));
     });
   }
 

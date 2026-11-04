@@ -13,6 +13,7 @@ function reconcilePaperAccounting({ db } = {}) {
   const add = (severity, entity, reference, explanation) => findings.push({ severity, entity, reference, explanation });
   const positions = db.prepare('SELECT * FROM paper_positions ORDER BY id').all();
   const fills = db.prepare('SELECT * FROM paper_fills ORDER BY id').all();
+  const orders = db.prepare('SELECT * FROM paper_orders ORDER BY id').all();
   const ledger = db.prepare('SELECT * FROM paper_account_entries ORDER BY id').all();
   const journal = db.prepare('SELECT * FROM trade_journal ORDER BY id').all();
   const account = db.prepare('SELECT * FROM paper_account WHERE id = 1').get() ?? null;
@@ -28,10 +29,32 @@ function reconcilePaperAccounting({ db } = {}) {
     return map;
   };
   const fillsByPosition = byPosition(fills);
+  const ordersByPosition = byPosition(orders);
   const ledgerByPosition = byPosition(ledger);
   const journalByPosition = byPosition(journal);
 
+  const ordersById = new Map(orders.map((row) => [Number(row.id), row]));  for (const order of orders) {
+    const position = order.position_id === null ? null : positionsById.get(Number(order.position_id));
+    const orderFillCount = fills.filter((fill) => Number(fill.order_id) === Number(order.id)).length;
+    if (orderFillCount !== 1) add('error', 'order', order.id, `Expected one persisted fill reference; found ${orderFillCount}.`);
+    if (Number(order.simulated) !== 1) add('critical', 'order', order.id, 'Order is not marked simulated.');
+    if (order.status !== 'filled') add('error', 'order', order.id, `Unsupported paper order status: ${String(order.status)}.`);
+    if (!['buy', 'sell'].includes(order.side)) add('error', 'order', order.id, `Unsupported paper order side: ${String(order.side)}.`);
+    if (!position) add('error', 'order', order.id, 'Order has no corresponding paper position.');
+    else if (order.token_address !== position.token_address) add('error', 'order', order.id, 'Order token identity differs from its referenced position.');
+    if (!closeEnough(order.requested_quantity, order.filled_quantity)) add('error', 'order', order.id, 'Filled quantity differs from the requested simulated quantity.');
+    if (!Number.isFinite(Date.parse(order.created_at)) || typeof order.origin !== 'string' || !order.origin.trim()) {
+      add('error', 'order', order.id, 'Order origin or timestamp is invalid.');
+    }
+  }
+
   for (const fill of fills) {
+    const order = fill.order_id === null ? null : ordersById.get(Number(fill.order_id));
+    if (!order) add('error', 'fill', fill.id, 'Fill has no originating simulated order.');
+    else if (order.position_id !== fill.position_id || order.token_address !== fill.token_address || order.side !== fill.side
+      || !closeEnough(order.reference_price_usd, fill.reference_price_usd)
+      || !closeEnough(order.fill_price_usd, fill.price_usd) || !closeEnough(order.filled_quantity, fill.quantity)
+      || !closeEnough(order.fee_usd, fill.fee_usd)) add('error', 'fill', fill.id, 'Fill differs from its originating simulated order.');
     const position = fill.position_id === null ? null : positionsById.get(Number(fill.position_id));
     if (!position) add('error', 'fill', fill.id, 'Fill has no corresponding paper position.');
     else if (fill.token_address !== position.token_address) add('error', 'fill', fill.id, 'Fill token identity differs from its referenced paper position.');
@@ -108,6 +131,7 @@ function reconcilePaperAccounting({ db } = {}) {
     const id = Number(position.id);
     const reference = String(id);
     const relatedFills = fillsByPosition.get(id) ?? [];
+    const relatedOrders = ordersByPosition.get(id) ?? [];
     const buys = relatedFills.filter((row) => row.side === 'buy');
     const sells = relatedFills.filter((row) => row.side === 'sell');
     const entries = ledgerByPosition.get(id) ?? [];
@@ -120,24 +144,39 @@ function reconcilePaperAccounting({ db } = {}) {
 
     for (const fill of relatedFills) {
       if (fill.side === 'buy' && fill.reason !== 'paper_entry') add('error', 'fill', fill.id, 'Opening fill has an unexpected lifecycle reason.');
-      if (fill.side === 'sell' && (fill.reason === 'paper_entry' || position.status !== 'closed')) {
+      if (fill.side === 'sell' && (fill.reason === 'paper_entry' || position.status !== 'closed' && position.status !== 'open')) {
         add('error', 'fill', fill.id, 'Exit fill has an inconsistent reason or position lifecycle.');
       }
     }
     if (buys.length !== 1) add('error', 'position', reference, `Expected one opening buy fill; found ${buys.length}.`);
-    if (position.status === 'open' && sells.length !== 0) add('error', 'position', reference, `Open position has ${sells.length} closing sell fills.`);
-    if (position.status === 'closed' && sells.length !== 1) add('error', 'position', reference, `Closed position requires one exit fill; found ${sells.length}.`);
+    if (!Number.isFinite(Number(position.quantity)) || Number(position.quantity) <= 0) add('error', 'position', reference, 'Position opening quantity is invalid.');
+    if (position.status === 'open' && Number(position.remaining_quantity ?? position.quantity) <= 0) add('error', 'position', reference, 'Open position has no remaining quantity.');
+    if (position.status === 'closed' && Number(position.remaining_quantity ?? 0) !== 0) add('error', 'position', reference, 'Closed position retains a non-zero quantity.');
+    const totalExitedQuantity = sells.reduce((sum, fill) => sum + Number(fill.quantity), 0);
+    const storedRemainingQuantity = Number(position.remaining_quantity ?? position.quantity);
+    if (position.status === 'open' && Math.abs(Number(buys[0]?.quantity ?? 0) - totalExitedQuantity - storedRemainingQuantity) > 1e-10) {
+      add('error', 'position', reference, 'Open position remaining quantity differs from entry quantity less cumulative exits.');
+    }
+    if (position.status === 'closed' && sells.length < 1) {
+      add('error', 'position', reference, `Closed position requires at least one exit fill; found ${sells.length}.`);
+    }
+    if (totalExitedQuantity > Number(buys[0]?.quantity ?? 0) + TOLERANCE_USD) {
+      add('error', 'position', reference, 'Cumulative exit fills exceed the opening quantity.');
+    }
+    if (position.status === 'closed' && !closeEnough(totalExitedQuantity, Number(buys[0]?.quantity ?? 0))) {
+      add('error', 'position', reference, 'Closed position sell quantity does not equal its opening quantity.');
+    }
     if (!['open', 'closed'].includes(position.status)) add('error', 'position', reference, `Unsupported position status: ${position.status}.`);
-    if (position.status === 'open' && (position.closed_at !== null || position.exit_price !== null || position.realized_pnl_usd !== null)) {
-      add('error', 'position', reference, 'Open position contains closed lifecycle fields.');
+    if (position.status === 'open' && (position.closed_at !== null || position.exit_price !== null)) {
+      add('error', 'position', reference, 'Open position contains final-close lifecycle fields.');
     }
     if (position.status === 'closed' && (!position.closed_at || !Number.isFinite(Date.parse(position.closed_at)))) {
       add('error', 'position', reference, 'Closed position has no valid close timestamp.');
     }
-    if (position.status === 'closed' && sells.length === 1 && position.closed_at
-      && Number.isFinite(Date.parse(position.closed_at)) && Number.isFinite(Date.parse(sells[0].executed_at))
-      && Date.parse(position.closed_at) !== Date.parse(sells[0].executed_at)) {
-      add('error', 'position', reference, 'Position close timestamp does not match its authoritative sell-fill execution timestamp.');
+    if (position.status === 'closed' && sells.length > 0 && position.closed_at
+      && Number.isFinite(Date.parse(position.closed_at)) && Number.isFinite(Date.parse(sells[sells.length - 1].executed_at))
+      && Date.parse(position.closed_at) !== Date.parse(sells[sells.length - 1].executed_at)) {
+      add('error', 'position', reference, 'Position close timestamp does not match its authoritative final sell-fill execution timestamp.');
     }
     if (position.status === 'closed' && closedEvents.length === 1 && position.closed_at
       && Number.isFinite(Date.parse(position.closed_at)) && Number.isFinite(Date.parse(closedEvents[0].created_at))
@@ -151,6 +190,10 @@ function reconcilePaperAccounting({ db } = {}) {
 
     if (buys.length === 1) {
       const buy = buys[0];
+      const expectedRemainingQuantity = position.status === 'closed' ? 0 : Math.max(0, Number(buy.quantity) - totalExitedQuantity);
+      if (!closeEnough(storedRemainingQuantity, expectedRemainingQuantity)) {
+        add('error', 'position', reference, 'Stored remaining quantity differs from entry quantity less cumulative exits.');
+      }
       if (!closeEnough(position.quantity, buy.quantity) || !closeEnough(position.entry_price, buy.price_usd)) {
         add('error', 'position', reference, 'Opening fill quantity or execution price differs from the position.');
       }
@@ -163,25 +206,44 @@ function reconcilePaperAccounting({ db } = {}) {
         + Number(ledger.filter((row) => row.id < debits[0].id).reduce((sum, row) => sum + Number(row.amount_usd), 0)))) {
         add('error', 'ledger', debits[0].id, 'Opening ledger debit balance reference is inconsistent.');
       }
-      if (sells.length === 1 && !closeEnough(buy.quantity, sells[0].quantity)) {
-        add('error', 'position', reference, 'Entry and exit quantities do not match.');
+      const exitedQuantity = sells.reduce((sum, sell) => sum + Number(sell.quantity), 0);
+      const remainingQuantity = Number(position.remaining_quantity ?? position.quantity);
+      if (!closeEnough(buy.quantity, exitedQuantity + remainingQuantity)) {
+        add('error', 'position', reference, 'Opening quantity does not equal cumulative exit quantity plus remaining quantity.');
       }
+      const relatedSellOrders = relatedOrders.filter((order) => order.side === 'sell');
+      if (relatedSellOrders.length !== sells.length) add('error', 'order', reference, 'Sell fills and simulated sell orders do not reconcile.');
+      const expectedEntryFee = buys[0].fee_usd;
+      if (!Number.isFinite(Number(expectedEntryFee))) add('error', 'position', reference, 'Opening fee is unavailable for proportional accounting.');
     }
-    if (sells.length === 1) {
-      const sell = sells[0];
-      if (!closeEnough(position.quantity, sell.quantity) || !closeEnough(position.exit_price, sell.price_usd)) {
-        add('error', 'position', reference, 'Exit fill quantity or execution price differs from the closed position.');
+    if (sells.length > 0) {
+      const sell = sells[sells.length - 1];
+      if (position.status === 'closed' && !closeEnough(position.exit_price, sell.price_usd)) {
+        add('error', 'position', reference, 'Final exit execution price differs from the closed position.');
       }
-      if (credits.length !== 1 || !closeEnough(credits[0]?.amount_usd, sell.notional_usd - sell.fee_usd)) {
-        add('error', 'position', reference, `Expected one exit ledger credit for proceeds net of fee; found ${credits.length}.`);
-      } else if (!closeEnough(credits[0].balance_after_usd, Number(credits[0].amount_usd)
-        + Number(ledger.filter((row) => row.id < credits[0].id).reduce((sum, row) => sum + Number(row.amount_usd), 0)))) {
-        add('error', 'ledger', credits[0].id, 'Exit ledger credit balance reference is inconsistent.');
+      const expectedExitCredits = sells.reduce((sum, item) => sum + Number(item.notional_usd) - Number(item.fee_usd), 0);
+      const actualExitCredits = credits.reduce((sum, item) => sum + Number(item.amount_usd), 0);
+      if (credits.length !== sells.length || !closeEnough(actualExitCredits, expectedExitCredits)) {
+        add('error', 'position', reference, `Expected ${sells.length} exit ledger credits matching net simulated proceeds; found ${credits.length}.`);
       }
-      const expectedPnl = sell.notional_usd - sell.fee_usd - (buys[0] ? buys[0].notional_usd + buys[0].fee_usd : 0);
+      for (const credit of credits) {
+        const precedingBalance = ledger.filter((row) => row.id < credit.id)
+          .reduce((sum, row) => sum + Number(row.amount_usd), 0);
+        if (!closeEnough(credit.balance_after_usd, Number(credit.amount_usd) + precedingBalance)) {
+          add('error', 'ledger', credit.id, 'Exit ledger credit balance reference is inconsistent.');
+        }
+      }
+      const entryFill = buys[0];
+      const exitedTotal = sells.reduce((sum, item) => sum + Number(item.quantity), 0);
+      const allocatedEntryCost = entryFill
+        ? (Number(entryFill.notional_usd) + Number(entryFill.fee_usd)) * (exitedTotal / Number(entryFill.quantity))
+        : 0;
+      const netExitTotal = sells.reduce((sum, item) => sum + Number(item.notional_usd) - Number(item.fee_usd), 0);
+      const expectedPnl = netExitTotal - allocatedEntryCost;
       if (!closeEnough(position.realized_pnl_usd, expectedPnl)) {
-        add('error', 'position', reference, 'Recorded realized P&L differs from net exit proceeds minus fully loaded entry cost.');
+        add('error', 'position', reference, 'Recorded cumulative realized P&L differs from net exit proceeds minus allocated entry cost.');
       }
+
       if (buys.length === 1 && Date.parse(sell.executed_at) < Date.parse(buys[0].executed_at)) {
         add('error', 'position', reference, 'Exit fill precedes its opening fill.');
       }
@@ -189,7 +251,7 @@ function reconcilePaperAccounting({ db } = {}) {
       add('error', 'position', reference, `Position without an exit fill has ${credits.length} exit ledger credits.`);
     }
     if (debits.length > 1) add('error', 'position', reference, `Duplicate opening ledger debits: ${debits.length}.`);
-    if (credits.length > 1) add('error', 'position', reference, `Duplicate exit ledger credits: ${credits.length}.`);
+    if (credits.length !== sells.length) add('error', 'position', reference, `Expected ${sells.length} exit ledger credits; found ${credits.length}.`);
     if (openedEvents.length !== 1) add('error', 'journal', reference, `Expected one position_opened journal reference; found ${openedEvents.length}.`);
     if ((position.status === 'closed' ? closedEvents.length !== 1 : closedEvents.length !== 0)) {
       add('error', 'journal', reference, `Journal close references do not match ${position.status} position state.`);
@@ -230,7 +292,7 @@ function reconcilePaperAccounting({ db } = {}) {
     }
     const ledgerCash = ledger.reduce((sum, row) => sum + Number(row.amount_usd), 0);
     if (!closeEnough(account.cash_usd, ledgerCash)) add('error', 'account', '1', `Cash balance ${account.cash_usd} differs from ledger sum ${ledgerCash}.`);
-    const realizedFromPositions = positions.filter((row) => row.status === 'closed').reduce((sum, row) => sum + Number(row.realized_pnl_usd ?? 0), 0);
+    const realizedFromPositions = positions.reduce((sum, row) => sum + Number(row.realized_pnl_usd ?? 0), 0);
     if (!closeEnough(account.realized_pnl_usd, realizedFromPositions)) add('error', 'account', '1', `Realized P&L ${account.realized_pnl_usd} differs from closed-position total ${realizedFromPositions}.`);
     const feesFromFills = fills.reduce((sum, row) => sum + Number(row.fee_usd), 0);
     if (!closeEnough(account.total_fees_usd, feesFromFills)) add('error', 'account', '1', `Account fees ${account.total_fees_usd} differ from simulated fill fees ${feesFromFills}.`);
@@ -248,11 +310,11 @@ function reconcilePaperAccounting({ db } = {}) {
     ok: findings.length === 0 && Boolean(account) && positions.length + fills.length + ledger.length > 0,
     findings,
     unsupported: [
-      { area: 'fill_to_decision', explanation: 'The schema does not store a decision-record id on fills, so that reference cannot be reconciled.' },
+      { area: 'decision_to_execution', explanation: 'Paper orders retain a decision reference when present; migrated legacy orders and manual close orders intentionally have no decision id.' },
       { area: 'journal_to_fill', explanation: 'Journal rows carry position references but not fill ids; reconciliation validates per-position fill-stage counts, not individual fill identity.' },
       { area: 'decision_to_journal', explanation: 'Decision and risk journal stages have no durable reference id to their related decision rows, so cross-record pairing is unverifiable.' }
     ],
-    checked: { positions: positions.length, fills: fills.length, ledgerEntries: ledger.length, journalEntries: journal.length, account: Boolean(account) },
+    checked: { positions: positions.length, orders: orders.length, fills: fills.length, ledgerEntries: ledger.length, journalEntries: journal.length, account: Boolean(account) },
     readOnly: true
   };
 }

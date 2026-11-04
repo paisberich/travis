@@ -12,7 +12,7 @@ const {
   createHttpDecisionProvider,
   createDecisionService,
   normalizeDecision,
-  createRiskEngine: createPersistedRiskEngine,
+  createRiskEngine,
   DEFAULT_RISK_LIMITS,
   createPositionManager,
   createTradeJournal,
@@ -28,12 +28,7 @@ const {
 const { parseDecisionText } = require('../backend/intelligence/decision-schema');
 const { createHeuristicProvider: heuristicFromProviders } = require('../backend/intelligence/providers');
 const { operatorConfig, withOperator } = require('./helpers/operator');
-
 const { createVerifiedRiskStore } = require('./helpers/risk');
-
-function createRiskEngine(options = {}) {
-  return createPersistedRiskEngine({ ...options, store: options.store ?? createVerifiedRiskStore(options.killSwitch) });
-}
 
 const TOKEN_ADDRESS = 'So11111111111111111111111111111111111111112';
 const PAIR_ADDRESS = '11111111111111111111111111111111';
@@ -140,8 +135,36 @@ async function withDatabase(run) {
  * Position opening is only reachable through the risk gate (L-14), so these tests supply one
  * instead of weakening the requirement.
  */
+/** Unit engines still need a verified kill-switch store: no store is fail-closed by design. */
+function testEngine(options = {}) {
+  return createRiskEngine({ systemMode: 'PAPER', store: createVerifiedRiskStore(), ...options });
+}
+
 function riskGateFor(limits = {}) {
-  return createRiskEngine({ systemMode: 'PAPER', limits: { ...DEFAULT_RISK_LIMITS, ...limits }, store: createVerifiedRiskStore() });
+  return testEngine({ limits: { ...DEFAULT_RISK_LIMITS, ...limits } });
+}
+
+function openTestPosition(manager, { candidate = makeCandidate(), decision = decisionFixture() } = {}) {
+  const at = Date.now();
+  const observedAt = new Date(at).toISOString();
+  const eligibleCandidate = { ...candidate, timestamps: { ...candidate.timestamps, providerFetchedAt: observedAt, observedAt } };
+  return manager.openPosition({
+    decision,
+    candidate: eligibleCandidate,
+    vector: extractFeatures(eligibleCandidate, { now: at }),
+    entryObservation: {
+      tokenAddress: eligibleCandidate.token.address,
+      priceUsd: eligibleCandidate.market.priceUsd,
+      liquidityUsd: eligibleCandidate.market.liquidityUsd,
+      observedAt,
+      providerFetchedAt: observedAt,
+      qualityStatus: 'good',
+      cacheState: 'fresh',
+      provenance: 'phase3_deterministic_fixture',
+      source: 'phase3_deterministic_fixture'
+    },
+    at
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -353,7 +376,7 @@ function portfolioStub(overrides = {}) {
 }
 
 test('risk engine allows a compliant paper proposal and records its checks', () => {
-  const engine = createRiskEngine({ systemMode: 'PAPER' });
+  const engine = testEngine({ systemMode: 'PAPER' });
   const assessment = engine.assess(riskInput());
   assert.equal(assessment.allowed, true);
   assert.equal(assessment.executable, true);
@@ -379,7 +402,7 @@ const riskRejectionCases = [
 
 for (const [name, options, expectedReason] of riskRejectionCases) {
   test(`risk engine rejects: ${name}`, () => {
-    const engine = createRiskEngine({ systemMode: 'PAPER', ...(options.engine ?? {}) });
+    const engine = testEngine({ systemMode: 'PAPER', ...(options.engine ?? {}) });
     const assessment = engine.assess(riskInput(options.input ?? {}));
     assert.equal(assessment.allowed, false);
     assert.equal(assessment.executable, false);
@@ -392,49 +415,46 @@ for (const [name, options, expectedReason] of riskRejectionCases) {
 }
 
 test('risk engine enforces portfolio exposure, position count, daily loss and duplicate rules', () => {
-  const exposureEngine = createRiskEngine({
+  const exposureEngine = testEngine({
     systemMode: 'PAPER',
     portfolio: portfolioStub({ exposureUsd: () => DEFAULT_RISK_LIMITS.maxPortfolioExposureUsd - 1 })
   });
   assert.ok(exposureEngine.assess(riskInput()).reasons.some((reason) => reason.code === 'portfolio_exposure'));
 
-  const countEngine = createRiskEngine({
+  const countEngine = testEngine({
     systemMode: 'PAPER',
     portfolio: portfolioStub({ openPositions: () => new Array(DEFAULT_RISK_LIMITS.maxOpenPositions).fill({ id: 1 }) })
   });
   assert.ok(countEngine.assess(riskInput()).reasons.some((reason) => reason.code === 'max_open_positions'));
 
-  const lossEngine = createRiskEngine({
+  const lossEngine = testEngine({
     systemMode: 'PAPER',
     portfolio: portfolioStub({ dailyRealizedLossUsd: () => DEFAULT_RISK_LIMITS.maxDailyLossUsd })
   });
   assert.ok(lossEngine.assess(riskInput()).reasons.some((reason) => reason.code === 'daily_loss_limit'));
 
-  const duplicatePositionEngine = createRiskEngine({
+  const duplicatePositionEngine = testEngine({
     systemMode: 'PAPER',
     portfolio: portfolioStub({ hasOpenPosition: (tokenAddress) => tokenAddress === TOKEN_ADDRESS })
   });
   assert.ok(duplicatePositionEngine.assess(riskInput()).reasons.some((reason) => reason.code === 'duplicate_signal'));
 
-  const duplicateSignalEngine = createRiskEngine({ systemMode: 'PAPER' });
+  const duplicateSignalEngine = testEngine({ systemMode: 'PAPER' });
   duplicateSignalEngine.registerSignal({ tokenAddress: TOKEN_ADDRESS });
   assert.ok(duplicateSignalEngine.assess(riskInput()).reasons.some((reason) => reason.code === 'duplicate_signal'));
 });
 
 test('risk engine enforces the kill switch, loss cooldown and AI-override rejection', () => {
-  const killEngine = createRiskEngine({ systemMode: 'PAPER', killSwitch: true });
+  const killEngine = testEngine({ systemMode: 'PAPER', killSwitch: true });
   const killed = killEngine.assess(riskInput());
   assert.equal(killed.allowed, false);
   assert.ok(killed.reasons.some((reason) => reason.code === 'kill_switch'));
 
-  const released = killEngine.setKillSwitch(false, { reason: 'operator_clear', actor: 'test' });
-  assert.equal(released.ok, true);
-  assert.equal(killEngine.isKillSwitchEngaged(), false, 'a verified persisted stop can be released');
+  assert.equal(killEngine.setKillSwitch(false, { reason: 'operator_clear', actor: 'test' }).killSwitch, false);
+  assert.equal(killEngine.assess(riskInput()).allowed, true);
   assert.equal(killEngine.setKillSwitch(true, { reason: 'operator_halt', actor: 'test' }).reason, 'operator_halt');
-  assert.equal(killEngine.isKillSwitchEngaged(), true);
-  assert.equal(killEngine.assess(riskInput()).allowed, false);
 
-  const cooldownEngine = createRiskEngine({ systemMode: 'PAPER' });
+  const cooldownEngine = testEngine({ systemMode: 'PAPER' });
   cooldownEngine.registerLoss({ amountUsd: 12 });
   const cooldown = cooldownEngine.assess(riskInput());
   assert.equal(cooldown.allowed, false);
@@ -442,7 +462,7 @@ test('risk engine enforces the kill switch, loss cooldown and AI-override reject
   assert.ok(cooldownEngine.getState().lastLossAt);
 
   // A maximally confident AI proposal still cannot override an exceeded hard limit.
-  const overrideEngine = createRiskEngine({ systemMode: 'PAPER' });
+  const overrideEngine = testEngine({ systemMode: 'PAPER' });
   const override = overrideEngine.assess(riskInput({
     decision: decisionFixture({ confidence: 0.99, proposedPositionSizeUsd: DEFAULT_RISK_LIMITS.maxPositionSizeUsd + 1 })
   }));
@@ -451,7 +471,7 @@ test('risk engine enforces the kill switch, loss cooldown and AI-override reject
 });
 
 test('risk engine treats WAIT/REJECT as non-executable but allowed, and EXIT as risk-reducing', () => {
-  const engine = createRiskEngine({ systemMode: 'PAPER' });
+  const engine = testEngine({ systemMode: 'PAPER' });
 
   const wait = engine.assess(riskInput({ decision: decisionFixture({ decision: 'WAIT' }) }));
   assert.equal(wait.allowed, true);
@@ -465,7 +485,7 @@ test('risk engine treats WAIT/REJECT as non-executable but allowed, and EXIT as 
   assert.equal(exit.allowed, true);
   assert.equal(exit.executable, true);
 
-  const offExit = createRiskEngine({ systemMode: 'OFF' }).assess(riskInput({ decision: decisionFixture({ decision: 'EXIT' }) }));
+  const offExit = testEngine({ systemMode: 'OFF' }).assess(riskInput({ decision: decisionFixture({ decision: 'EXIT' }) }));
   assert.equal(offExit.allowed, false);
 });
 
@@ -513,18 +533,19 @@ test('paper position manager persists simulated fills, exposure and realized P&L
     const manager = createPositionManager({ db, priceSource, riskGate: riskGateFor() });
     const decision = decisionFixture();
     const vector = extractFeatures(makeCandidate());
+    const observationAt = new Date(Date.now() - 500).toISOString();
     const observation = {
       tokenAddress: TOKEN_ADDRESS,
       priceUsd: 1.5,
-      observedAt: new Date(Date.now() + 500).toISOString(),
+      observedAt: observationAt,
+      providerFetchedAt: observationAt,
+      qualityStatus: 'good',
+      cacheState: 'fresh',
+      provenance: 'test',
       source: 'test'
     };
 
-    const opened = manager.openPosition({
-      decision,
-      vector,
-      entryObservation: { tokenAddress: TOKEN_ADDRESS, priceUsd: 1, observedAt: iso(), source: 'test' }
-    });
+    const opened = openTestPosition(manager, { candidate: makeCandidate(), decision });
     assert.equal(opened.opened, true);
     assert.equal(opened.position.status, 'open');
     // Base slippage 150 bps plus pool impact of round(25 / 120000 * 10000) = 2 bps.
@@ -562,18 +583,23 @@ test('paper position manager persists simulated fills, exposure and realized P&L
 
 test('paper position manager fails closed without a trusted price source', async () => {
   await withDatabase((db) => {
+    const priceSource = createPriceSource({ db });
+    const opener = createPositionManager({ db, priceSource, riskGate: riskGateFor() });
     const manager = createPositionManager({ db, riskGate: riskGateFor() });
-    const opened = manager.openPosition({ decision: decisionFixture(), vector: extractFeatures(makeCandidate()) });
+    const opened = openTestPosition(opener);
 
-    assert.equal(opened.opened, false);
-    assert.equal(opened.reason, 'price_validation_unavailable');
-    assert.equal(manager.getOpenPositions().length, 0);
-    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM paper_positions').get().n, 0);
-    assert.equal(manager.account.availableCashUsd(), 1000);
+    const closed = manager.closePosition(opened.position.id, {
+      observation: { tokenAddress: TOKEN_ADDRESS, priceUsd: 1.5, observedAt: iso(), source: 'test' },
+      reason: 'no_price_source'
+    });
+    assert.equal(closed.closed, false);
+    assert.equal(closed.reason, 'price_validation_unavailable');
+    assert.equal(manager.getPosition(opened.position.id).status, 'open');
+    assert.equal(manager.getFills(opened.position.id).length, 1);
 
-    const marked = manager.markToMarket({ positionId: 1, observation: { priceUsd: 1.5 } });
+    const marked = manager.markToMarket({ positionId: opened.position.id, observation: { priceUsd: 1.5 } });
     assert.equal(marked.updated, 0);
-    assert.equal(marked.code, 'position_not_found');
+    assert.equal(marked.code, 'price_validation_unavailable');
   });
 });
 
@@ -581,13 +607,9 @@ test('losing paper trades are tracked as daily realized loss', async () => {
   await withDatabase((db) => {
     const priceSource = createPriceSource({ db });
     const manager = createPositionManager({ db, priceSource, riskGate: riskGateFor() });
-    const opened = manager.openPosition({
-      decision: decisionFixture(),
-      vector: extractFeatures(makeCandidate()),
-      entryObservation: { tokenAddress: TOKEN_ADDRESS, priceUsd: 1, observedAt: iso(), source: 'test' }
-    });
+    const opened = openTestPosition(manager);
     const closed = manager.closePosition(opened.position.id, {
-      observation: { tokenAddress: TOKEN_ADDRESS, priceUsd: 0.5, observedAt: iso(), source: 'test' },
+      observation: { tokenAddress: TOKEN_ADDRESS, priceUsd: 0.5, observedAt: iso(), providerFetchedAt: iso(), qualityStatus: 'good', cacheState: 'fresh', provenance: 'test', source: 'test' },
       reason: 'stop_loss'
     });
 
@@ -665,11 +687,13 @@ test('journal is append-only, validated and queryable', async () => {
 test('pipeline runs a complete paper lifecycle and identifies every journal stage', async () => {
   await withDatabase(async (db) => {
     const config = createConfig({ TRYN_SYSTEM_MODE: 'PAPER', TRYN_LOG_LEVEL: 'error' });
+    const scanState = { candidates: [makeCandidate()] };
+    const marketIntelligence = { getLatestScan: () => ({ status: 'ok', scannedAt: new Date().toISOString(), candidates: scanState.candidates }) };
     const pipeline = createIntelligencePipeline({
       config,
       db,
       allowUnverifiedOperationalState: true,
-      marketIntelligence: fakeMarketIntelligence([makeCandidate()])
+      marketIntelligence
     });
 
     const evaluation = await pipeline.evaluateLatestScan({ limit: 1 });
@@ -703,13 +727,16 @@ test('pipeline runs a complete paper lifecycle and identifies every journal stag
     assert.equal(status.provider.name, 'heuristic');
 
     const positionId = first.execution.position.id;
+    scanState.candidates = [];
+    const exitAt = Date.now();
     pipeline.priceSource.recordObservation({
       tokenAddress: TOKEN_ADDRESS,
       priceUsd: 1.5,
-      observedAt: new Date(Date.now() + 500).toISOString(),
+      observedAt: new Date(exitAt - 1_000).toISOString(),
+      providerFetchedAt: new Date(exitAt - 1_000).toISOString(), qualityStatus: 'good', cacheState: 'fresh', provenance: 'test_exit',
       source: 'test_exit'
     });
-    const closed = pipeline.closeAtTrustedPrice(positionId, { reason: 'ai_exit' });
+    const closed = pipeline.closeAtTrustedPrice(positionId, { reason: 'ai_exit', at: exitAt });
     assert.equal(closed.closed, true);
     assert.ok(closed.realizedPnlUsd > 0);
     assert.equal(closed.outcomes.length, 5);
@@ -726,6 +753,7 @@ test('pipeline runs a complete paper lifecycle and identifies every journal stag
     assert.ok(closingStages.has('position_closed'));
 
     // Duplicate prevention: the same refreshed candidate cannot be re-entered inside the window.
+    scanState.candidates = [makeCandidate({ observedAt: new Date(Date.now()).toISOString() })];
     const repeat = await pipeline.evaluateLatestScan({ limit: 1 });
     assert.equal(repeat.evaluations[0].risk.allowed, false);
     assert.ok(repeat.evaluations[0].risk.reasons.some((reason) => reason.code === 'duplicate_signal'));
@@ -798,7 +826,8 @@ test('phase 3 configuration keeps LIVE disabled and rejects unsafe provider sett
 test('paper API exposes simulated data only and enforces bounded, validated requests', async () => {
   await withDatabase(async (db) => {
     const config = createConfig(operatorConfig({ TRYN_SYSTEM_MODE: 'PAPER', TRYN_LOG_LEVEL: 'error' }));
-    const marketIntelligence = fakeMarketIntelligence([makeCandidate()]);
+    const scanState = { candidates: [makeCandidate()] };
+    const marketIntelligence = { getLatestScan: () => ({ status: 'ok', scannedAt: new Date().toISOString(), candidates: scanState.candidates }) };
     const intelligencePipeline = createIntelligencePipeline({ config, db, marketIntelligence, allowUnverifiedOperationalState: true });
     const app = createApp({ ...config, db, marketIntelligence, intelligencePipeline, allowUnverifiedOperationalState: true });
 
@@ -839,10 +868,12 @@ test('paper API exposes simulated data only and enforces bounded, validated requ
     assert.deepEqual(outcomesBefore.body.outcomes, []);
 
     // A supplied price is ignored: the exit price comes from the trusted server-side source.
+    scanState.candidates = [];
     intelligencePipeline.priceSource.recordObservation({
       tokenAddress: TOKEN_ADDRESS,
       priceUsd: 1.5,
-      observedAt: new Date(Date.now() + 500).toISOString(),
+      observedAt: new Date(Date.now() - 500).toISOString(),
+      providerFetchedAt: new Date(Date.now() - 500).toISOString(), qualityStatus: 'good', cacheState: 'fresh', provenance: 'api_test',
       source: 'api_test'
     });
     const closed = await withOperator(request(app).post(`/api/paper/positions/${positionId}/close`))

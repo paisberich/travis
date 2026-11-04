@@ -3,6 +3,7 @@ const JOURNAL_STAGES = Object.freeze([
   'ai_decision',
   'risk_decision',
   'execution_blocked',
+  'paper_order',
   'paper_fill',
   'position_opened',
   'position_closed',

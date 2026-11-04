@@ -74,6 +74,10 @@ test('real local PAPER lifecycle opens from trusted price, monitors, exits, and 
       priceUsd,
       liquidityUsd: 120_000,
       observedAt: new Date(timestamp).toISOString(),
+      providerFetchedAt: new Date(timestamp).toISOString(),
+      qualityStatus: 'good',
+      cacheState: 'fresh',
+      provenance: 'deterministic_lifecycle_fixture',
       source: 'deterministic_lifecycle_fixture'
     });
     pipeline.priceSource.recordObservation(observation(1));
@@ -199,11 +203,16 @@ test('account reconciliation detects missing/duplicate/orphan fills, ledger, bal
       db, config, operationalState, marketIntelligence, now: () => now,
       provider: { name: 'fixture', model: 'fixture', enabled: true, async decide() { return fixtureDecision('BUY', now); } }
     });
-    pipeline.priceSource.recordObservation({ tokenAddress: TOKEN_ADDRESS, priceUsd: 1, observedAt: new Date(now).toISOString(), source: 'reconcile_fixture', liquidityUsd: 120_000 });
+    const observationAt = (timestamp, priceUsd) => ({
+      tokenAddress: TOKEN_ADDRESS, priceUsd, observedAt: new Date(timestamp).toISOString(),
+      providerFetchedAt: new Date(timestamp).toISOString(), qualityStatus: 'good', cacheState: 'fresh',
+      provenance: 'reconcile_fixture', source: 'reconcile_fixture', liquidityUsd: 120_000
+    });
+    pipeline.priceSource.recordObservation(observationAt(now, 1));
     const entry = await pipeline.evaluateCandidate(candidate, { at: now });
     assert.equal(entry.execution.executed, true, JSON.stringify(entry.execution));
     const id = entry.execution.position.id;
-    pipeline.priceSource.recordObservation({ tokenAddress: TOKEN_ADDRESS, priceUsd: 1.6, observedAt: new Date(now + 1_000).toISOString(), source: 'reconcile_fixture', liquidityUsd: 120_000 });
+    pipeline.priceSource.recordObservation(observationAt(now + 1_000, 1.6));
     const exit = pipeline.closeAtTrustedPrice(id, { at: now + 1_000, reason: 'controlled_exit' });
     assert.equal(exit.closed, true);
     assert.equal(pipeline.reconcileAccounting().ok, true);
@@ -238,7 +247,8 @@ test('account reconciliation detects missing/duplicate/orphan fills, ledger, bal
       journal: db.prepare('SELECT * FROM trade_journal ORDER BY id').all(),
       account: db.prepare('SELECT * FROM paper_account ORDER BY id').all()
     }), beforeReconcile, 'corrupt reconciliation leaves every table unchanged');
-    assert.ok(findings.some((item) => item.entity === 'position' && item.reference === String(id) && /quantity or execution price/.test(item.explanation)));
+    // The duplicate fill has no originating paper order; the position also has two opening buys.
+    assert.ok(findings.some((item) => item.entity === 'fill' && /no originating simulated order/.test(item.explanation)));
     assert.ok(findings.some((item) => item.entity === 'account' && /Cash balance/.test(item.explanation)));
     assert.ok(findings.some((item) => item.entity === 'account' && /Realized P&L/.test(item.explanation)));
     assert.ok(findings.some((item) => item.entity === 'journal' && item.reference === String(id) && /close references/.test(item.explanation)));
@@ -262,13 +272,13 @@ test('account reconciliation detects missing/duplicate/orphan fills, ledger, bal
     assert.ok(closeFindings.some((item) => item.entity === 'position' && item.reference === String(id) && /no valid close timestamp/.test(item.explanation)));
     db.prepare('UPDATE paper_positions SET closed_at = ? WHERE id = ?').run(new Date(Date.parse(sell.executed_at) + 10_000).toISOString(), id);
     closeFindings = pipeline.reconcileAccounting().findings;
-    assert.ok(closeFindings.some((item) => /close timestamp does not match its authoritative sell-fill/.test(item.explanation)));
+    assert.ok(closeFindings.some((item) => /close timestamp does not match its authoritative final sell-fill/.test(item.explanation)));
     assert.ok(closeFindings.some((item) => /close timestamp does not match its persisted close journal/.test(item.explanation)));
     assert.equal(db.prepare('SELECT realized_pnl_usd FROM paper_positions WHERE id = ?').get(id).realized_pnl_usd, closedAt.realized_pnl_usd);
     db.prepare('UPDATE paper_positions SET closed_at = ? WHERE id = ?').run(closedAt.closed_at, id);
     db.prepare("DELETE FROM paper_fills WHERE position_id = ? AND side = 'sell'").run(id);
     closeFindings = pipeline.reconcileAccounting().findings;
-    assert.ok(closeFindings.some((item) => /Closed position requires one exit fill; found 0/.test(item.explanation)));
+    assert.ok(closeFindings.some((item) => /Closed position requires at least one exit fill; found 0/.test(item.explanation)));
     db.prepare("INSERT INTO paper_fills (id, position_id, token_address, side, simulated, reference_price_usd, price_usd, quantity, notional_usd, fee_usd, slippage_bps, slippage_usd, reason, executed_at) VALUES (?, ?, ?, 'sell', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
       .run(sell.id, id, sell.token_address, sell.simulated, sell.reference_price_usd, sell.price_usd, sell.quantity,
         sell.notional_usd, sell.fee_usd, sell.slippage_bps, sell.slippage_usd, sell.reason, sell.executed_at);

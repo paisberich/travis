@@ -581,7 +581,8 @@ test('criterion 9: open positions keep their accounting while new work is refuse
     pipeline.priceSource.recordObservation({
       tokenAddress: TOKEN_ADDRESS,
       priceUsd: before.position.entryPrice,
-      observedAt: new Date(Date.now() + 500).toISOString(),
+      observedAt: new Date(Date.now() - 500).toISOString(),
+      providerFetchedAt: new Date(Date.now() - 500).toISOString(), qualityStatus: 'good', cacheState: 'fresh', provenance: 'fail_closed_suite',
       source: 'fail_closed_suite'
     });
     const monitored = await request(app).post('/api/paper/monitor').set(OPERATOR_HEADER, OPERATOR_TOKEN).send({ limit: 5 });

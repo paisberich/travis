@@ -131,7 +131,11 @@ test('authorized /stop durably engages kill switch and real pipeline blocks new 
   const reply = await command(ctx.gateway, '/stop');
   assert.match(reply, /durably persisted/);
   assert.equal(ctx.pipeline.getStatus().killSwitch, true);
-  ctx.pipeline.priceSource.recordObservation({ tokenAddress: TOKEN_ADDRESS, priceUsd: 1, observedAt: new Date(NOW).toISOString(), source: 'test' });
+  const observedAt = new Date(NOW).toISOString();
+  ctx.pipeline.priceSource.recordObservation({
+    tokenAddress: TOKEN_ADDRESS, priceUsd: 1, observedAt, providerFetchedAt: observedAt,
+    qualityStatus: 'good', cacheState: 'fresh', provenance: 'telegram_test', source: 'telegram_test'
+  });
   const result = await ctx.pipeline.evaluateCandidate(makeCandidate({ observedAt: new Date(NOW).toISOString() }), { at: NOW });
   assert.equal(result.execution.executed, false);
   assert.equal(result.execution.reason, 'risk_rejected');

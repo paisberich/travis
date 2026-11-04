@@ -263,7 +263,7 @@ systemctl status tryn
 journalctl -u tryn -f
 ```
 
-`GET /api/health` is liveness only and can return 200 while dependencies are incomplete. Use `GET /api/ready` as the dependency/readiness gate; it returns 503 when SQLite, PAPER-only intelligence, operational state, or persistent risk state cannot be verified. Provider and Telegram connectivity remain explicitly unverified unless separately tested. The readiness response does not make an external provider call.
+`GET /api/health` verifies process response, SQLite queryability and a verified persisted operational state (a verified OFF is healthy); it does not check providers or trading readiness. Use `GET /api/ready` as the fuller dependency/readiness gate; it returns 503 when SQLite, PAPER-only intelligence, operational state, or persistent risk state cannot be verified. Provider and Telegram connectivity remain explicitly unverified unless separately tested. The readiness response does not make an external provider call.
 
 **Health check**
 
