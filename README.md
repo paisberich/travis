@@ -35,6 +35,8 @@ Run the complete test suite with:
 npm test
 ```
 
+Continuous integration (`.github/workflows/ci.yml`) installs with `npm ci` and runs `npm test` for every push, pull request and manual dispatch on Node.js 22 and 24. It uses no repository secret or external service.
+
 Tests use deterministic provider mocks and need no API keys or network access. The Phase 3 suite covers features, decision schema validation, provider failures, every risk limit, paper fills, position lifecycle, outcomes and the HTTP API.
 
 ## Configuration

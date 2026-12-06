@@ -8,7 +8,7 @@ Project Identity
 * Repository: Existing GitHub repository
 * Coordination mode: Asynchronous, repository-based
 * Coordinator: Not implemented yet
-* Last updated: YYYY-MM-DD
+* Last updated: 2026-12-06
 
 Current Milestone
 
@@ -71,6 +71,16 @@ Safety Status
 * Wallet private keys and seed phrases: Must never be committed.
 * Financial transactions: Require explicit authorization and safeguards.
 * Automated code changes: Must be reviewed and verified before integration.
+
+Engineering Baseline — 2026-12-06
+
+* Baseline commit: `7daf5fcb24704a3c58d64fe8bb2b47863c8a0e33` on branch `freebuff/1f97677b1c1cc26c6beb0335`.
+* GitHub Actions CI (`.github/workflows/ci.yml`) runs `npm ci` and `npm test` for pushes, pull requests and manual dispatch on Node.js 22 and 24. It uses no repository secret or external service.
+* Local verification on Node v24.22.1 / npm 11.19.1: `npm ci` exit 0. Baseline `npm test`: 486 tests, 485 passed, 1 failed because `docs/security.md` was missing. After adding that document: 486 passed, 0 failed, exit 0.
+* Dependency audit: 2 advisories at baseline (body-parser, high; qs, moderate), 0 after updating `body-parser` to 2.4.0 and `qs` to 6.17.1 within express 5.2.1's declared ranges. `express` and `package.json` are unchanged.
+* Test isolation: the suite uses deterministic provider mocks, temporary SQLite databases and a fixed test-only operator token; no real credential, API key or network service is required.
+* Not verified: the first GitHub Actions run (no push or pull request was made from this environment), Node.js 22 locally, any deployed host, and real provider, Telegram or browser behaviour.
+* Residual documentation issue: README references `archive/railway/`, which does not exist in this tree. It is pre-existing and was not changed by this intervention.
 
 Update Rules
 

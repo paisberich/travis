@@ -60,6 +60,68 @@ Acceptance criteria
 
 ⸻
 
+Handoff ID: HO-015
+
+* Date: 2026-12-06
+* Task ID: CI-001
+* From: Buffy (Freebuff agent)
+* To: project owner / next TRYN engineering agent
+* Status: OPEN
+
+Objective
+
+Establish a reproducible Node.js >= 22 CI baseline for the existing TRYN suite and document the security boundaries the README already referenced, without changing application behaviour, the trading strategy, mocks or any credential.
+
+Repository state before edits
+
+* Branch: `freebuff/1f97677b1c1cc26c6beb0335`
+* HEAD: `7daf5fcb24704a3c58d64fe8bb2b47863c8a0e33` (Merge origin/main into PAPER-only hardening)
+* Working tree clean; the repository had no `.github` directory.
+
+Work Completed
+
+* Added `.github/workflows/ci.yml`: `npm ci` then `npm test` on `pull_request`, `push` and `workflow_dispatch`, on Node.js 22 and 24 (`ubuntu-latest`), with read-only token permissions, per-ref concurrency cancellation and a 15-minute job timeout. No secret or external service is referenced.
+* Confirmed the suite needs no real credentials or network: it uses deterministic provider mocks, temporary SQLite databases and the fixed test-only token in `tests/helpers/operator.js`, and Telegram polling stays off.
+* Added `docs/security.md`, which README already linked and `tests/phase7-hosting-decision.test.js` asserts. It records the implemented authorization, session, Telegram, provider, logging and secret-handling boundaries and their per-process limitations. No application code changed.
+* Patched two vulnerable transitive packages with `npm audit fix`: `body-parser` 2.3.0 -> 2.4.0 (GHSA-27r3-jxmh-p828, high) and `qs` 6.16.0 -> 6.17.1 (GHSA-6pq8-jhm2-2vcw, moderate). Both remain inside express 5.2.1's declared ranges (`^2.2.1`, `^6.14.0`); `express` and `package.json` are unchanged.
+
+Files Changed
+
+* `.github/workflows/ci.yml` (new)
+* `docs/security.md` (new)
+* `package-lock.json` (two transitive versions only)
+* `README.md`, `coordination/TASK.md`, `coordination/STATUS.md`, `coordination/HANDOFF.md`
+
+Verification
+
+* Checks performed: `npm ci` before and after the lockfile update, full `npm test`, `npm audit`, and a YAML parse of the workflow file.
+* Actual results: `npm ci` exit 0 both times (Node v24.22.1 / npm 11.19.1). Baseline `npm test`: 486 tests, 485 passed, 1 failed with `ENOENT docs/security.md`. After the fix: 486 tests, 486 passed, 0 failed, exit 0. `npm audit` reported 2 vulnerabilities before and 0 after.
+* Checks not performed: the workflow has not run on GitHub Actions (the branch was not pushed from this environment), Node.js 22 was not executed locally, and no deployed host, real provider, Telegram account or browser rendering was exercised.
+
+Current State
+
+The suite is green locally and the CI definition parses as valid YAML. Remote CI is not yet proven: the first run requires a push or pull request.
+
+Blockers
+
+None in the repository. The first GitHub Actions run stays unverified until the branch is pushed or a pull request is opened.
+
+Required Next Action
+
+Push the branch (or open a pull request) and confirm both matrix jobs pass on GitHub; record the run reference here.
+
+Acceptance Criteria
+
+* `npm ci` installs from `package-lock.json` on Node.js 22 and 24 without extra secrets.
+* `npm test` passes in both matrix jobs.
+* No application behaviour, trading strategy, mock or LIVE constraint changes in this intervention.
+
+Additional Context
+
+README (Install and run), `docs/security.md`, `docs/live-readiness.md`, CI-001 in `coordination/TASK.md`.
+
+⸻
+
 
 Purpose
 

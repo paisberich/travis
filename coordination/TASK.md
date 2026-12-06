@@ -113,6 +113,20 @@ COORD-007 — Design the reusable coordinator
     * [ ]	Human approval and safety controls are defined.
 * Verification: Pending.
 
+CI-001 — Establish a reproducible GitHub Actions CI baseline
+
+* Status: DONE
+* Owner: Buffy (Freebuff agent)
+* Description: Add a CI workflow that installs from the lockfile and runs the existing test suite for pushes and pull requests, verify the suite needs no real credentials or external services, and address only demonstrable findings.
+* Acceptance criteria:
+    * [x]	`.github/workflows/ci.yml` runs `npm ci` and `npm test` on push, pull request and manual dispatch.
+    * [x]	Node.js 22 (minimum supported) and 24 are covered; no repository secret is required.
+    * [x]	`npm ci` and the full suite were executed locally and the results recorded.
+    * [x]	Vulnerable dependencies were identified, patched only within existing semver ranges, and re-audited.
+    * [ ]	The workflow has produced a green run on GitHub Actions (pending a push or pull request).
+* Verification: npm ci exit 0; npm test 486/486 passed after adding the missing `docs/security.md`; npm audit 0 vulnerabilities after patching body-parser to 2.4.0 and qs to 6.17.1. See coordination/HANDOFF.md HO-015.
+* Notes: The baseline commit 7daf5fc failed one documentation test because `docs/security.md` did not exist; the file was added without changing application code. The first remote CI run remains unverified.
+
 ⸻
 
 TRYN Development Tasks
