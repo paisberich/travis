@@ -64,7 +64,7 @@ The current process reconstructs persisted risk state, paper positions, account 
 
 ## Graceful shutdown
 
-On `SIGTERM` or `SIGINT`, the backend prevents new scheduler/Telegram work, stops accepting new HTTP connections, drains in-flight HTTP and background work within bounded limits, then closes SQLite last. The shutdown controller is idempotent. If draining times out or fails, it leaves SQLite open for process termination/WAL recovery and reports nonzero status rather than closing a database that active work may still use.
+On `SIGTERM` or `SIGINT`, the backend prevents new scheduler/Telegram work, stops accepting new HTTP connections, drains in-flight HTTP and background work within bounded limits, flushes the pending security-audit aggregate while SQLite is still open, then closes SQLite last. The audit flush is best effort: a failure is logged and does not block shutdown. The shutdown controller is idempotent, so a repeated signal does not write the aggregate twice. If draining times out or fails, it leaves SQLite open for process termination/WAL recovery and reports nonzero status rather than closing a database that active work may still use. A `SIGKILL` or abrupt crash bypasses this path and can lose in-memory audit counters accumulated since the last persisted row or summary.
 
 For a local process, use the terminal's normal interrupt/termination mechanism. Do not kill the process with an unbounded command or delete the database while it is running.
 

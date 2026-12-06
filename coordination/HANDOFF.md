@@ -1,5 +1,56 @@
 TRYN — Agent Handoff Log
 
+Handoff ID: HO-017
+
+* Date: 2026-12-06
+* Task ID: SEC-002 (Batch 1 final hardening micro-batch)
+* From: Buffy (Freebuff agent)
+* To: project owner / next TRYN engineering agent
+* Status: OPEN — awaiting review; Batch 2 not started
+
+Objective
+
+Close only the verified Batch 1 follow-ups: audit aggregate flush on graceful shutdown, eviction
+resistance for the per-source login limiter, and missing proxy/route coverage tests.
+
+Repository state before edits
+
+* Branch: `fix/security-batch-1`
+* HEAD: `7e61bb47d52aed1f994dba9e2351d8141f3ca2b9`
+
+Work Completed
+
+* SEC-01: added `createAuditFlusher(app)` in `backend/index.js` and passed it to every shutdown
+  controller. The aggregate is flushed after HTTP/background drain and before SQLite closes. The
+  flush is synchronous, wrapped in try/catch and never aborts shutdown; repeated shutdown returns
+  the first run and `flush()` resets its counters, so a rollover plus flush cannot double-count.
+* SEC-03: login eviction now prefers the least-recently-used **unblocked** source. A blocked bucket
+  survives rotation through one-shot sources. When every tracked source is blocked, the oldest
+  blocked bucket is evicted to keep the map bounded; that residual is documented. No global failure
+  cap was added, because a hard cap would allow an operator lockout.
+* SEC-04: added explicit throttle tests for candidates, snapshots and reconciliation, plus HEAD,
+  trailing slash, case variants and trusted-hop chains 0/1/2, including the mismatch that exposes
+  the client-controlled prefix when `TRYN_TRUST_PROXY_HOPS` exceeds the real proxy chain. Health and
+  readiness exclusions are unchanged.
+* Documented graceful-flush behavior and the `SIGKILL`/crash loss of in-memory counters in
+  `docs/security.md`, `docs/operations.md` and `docs/configuration.md`.
+
+Verification
+
+* `npm test`: **520 tests, 520 passed, 0 failed**, exit 0 (506 previous + 14 new).
+* `npm audit`: result recorded below after execution.
+* `git diff --check`: clean, exit 0.
+* Remote CI for this micro-batch: pending verification at the time of writing.
+
+Remaining limitations
+
+* `SIGKILL` or an abrupt crash still loses in-memory audit counters accumulated since the last
+  persisted row/summary; graceful `SIGTERM`/`SIGINT` flushes them.
+* Filling the login map entirely with blocked sources still evicts the oldest blocked bucket; the
+  reset requires 10 * `TRYN_LOGIN_MAX_TRACKED_SOURCES` failed attempts at the defaults and is
+  documented. Distributed per-source attempts are not globally capped by design.
+* All counters and caches remain per process and in memory.
+
 Handoff ID: HO-016
 
 * Date: 2026-12-06

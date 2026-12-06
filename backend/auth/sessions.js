@@ -60,10 +60,14 @@ function bounded(value, fallback, minimum, maximum) {
  * source comes from the resolver used by the route (`req.ip`): with proxy trust disabled, which
  * is the default, it is the socket address and cannot be rotated with `X-Forwarded-For`.
  *
- * The tracking map is bounded; the least recently seen source is evicted. Eviction can reset an
- * old source's counter, but it does not make guessing practical: the credential is compared in
- * constant time and its strength is a separate control (SEC-05, Batch 2). State is per process and
- * in memory, so it bounds one instance rather than a fleet.
+ * The tracking map is bounded. Eviction prefers the least recently seen source that has not yet
+ * reached the failure limit, so a blocked bucket is not reset just because an attacker rotates to
+ * new one-shot sources. When every tracked source is blocked, the oldest blocked bucket is evicted;
+ * that residual reset requires filling the whole map with blocked sources (10 *
+ * maxTrackedSources failed attempts at the defaults) and is documented rather than hidden. There is
+ * no global failure cap: a hard global cap would let an attacker lock the legitimate operator out,
+ * and the internal credential strength remains SEC-05's control. State is per process and in
+ * memory, so it bounds one instance rather than a fleet.
  */
 function createLoginLimiter({
   maxAttempts = DEFAULT_MAX_LOGIN_ATTEMPTS,
@@ -88,6 +92,20 @@ function createLoginLimiter({
     return kept;
   }
 
+  /**
+   * Evicts the least-recently-used unblocked source. Only when every tracked source is blocked
+   * does it fall back to the oldest blocked source; the fallback is the documented residual.
+   */
+  function evictOne() {
+    for (const [key, attempts] of failures) {
+      if (attempts.length < maxAttempts) {
+        failures.delete(key);
+        return;
+      }
+    }
+    failures.delete(failures.keys().next().value);
+  }
+
   return {
     check(source = 'unknown', at = now()) {
       const key = normalizeClientSource(source);
@@ -101,10 +119,15 @@ function createLoginLimiter({
     },
     recordFailure(source = 'unknown', at = now()) {
       const key = normalizeClientSource(source);
+      const existing = failures.has(key);
       const attempts = prune(key, at);
       attempts.push(at);
+      // Evict before inserting a new source so the incoming unblocked bucket cannot become its
+      // own eviction victim; only already-tracked buckets are candidates.
+      if (!existing) {
+        while (failures.size >= maxSources) evictOne();
+      }
       failures.set(key, attempts);
-      while (failures.size > maxSources) failures.delete(failures.keys().next().value);
     },
     reset(source) {
       if (source === undefined) failures.clear();

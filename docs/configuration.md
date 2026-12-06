@@ -294,7 +294,10 @@ the source map is bounded. Failed logins are throttled per source, not globally.
 | `TRYN_WALLET_CACHE_TTL_MS` | `15000` | Successful wallet read cache; cached responses keep their original `retrievedAt` and are marked `cached: true`. `0` disables caching but not concurrent-request coalescing. |
 | `TRYN_WALLET_ERROR_CACHE_TTL_MS` | `5000` | Short cache for an explicit wallet failure, bounding RPC calls during an outage. An expired entry is never used as a fallback. |
 
-All of these counters and caches are per process and in memory; a restart clears them.
+All of these counters and caches are per process and in memory; a restart clears them. A graceful
+shutdown flushes the pending audit aggregate before SQLite closes, but a `SIGKILL` or abrupt crash
+can still lose counters accumulated in memory. The login limiter evicts unblocked sources first and
+documents the all-blocked fallback instead of imposing a global cap that could lock the operator out.
 
 ### Operator session and operational state (Phase 4)
 

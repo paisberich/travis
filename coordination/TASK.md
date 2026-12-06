@@ -142,6 +142,19 @@ SEC-001 — Security remediation batch 1 (SEC-01 to SEC-04)
 * Verification: `npm test` 506/506 passed (exit 0); `npm audit` 0 vulnerabilities; `git diff --check` clean. See coordination/HANDOFF.md HO-016.
 * Notes: per-process state only; no code or configuration change enables live trading, signing, broadcasting or execution routes.
 
+SEC-002 — Batch 1 final hardening micro-batch
+
+* Status: DONE — pending owner review; Batch 2 not started
+* Owner: Buffy (Freebuff agent)
+* Branch: `fix/security-batch-1`, based on `7e61bb47d52aed1f994dba9e2351d8141f3ca2b9`.
+* Description: Flush the bounded audit aggregate on graceful shutdown; make login eviction preserve blocked buckets where possible; add trusted-proxy and expensive-read route coverage tests.
+* Acceptance criteria:
+    * [x]	Audit flush runs before SQLite closes, is idempotent, never blocks shutdown, and cannot double-count after rollover.
+    * [x]	Login eviction does not reset a blocked bucket while unblocked buckets exist; all-blocked fallback is documented and tested.
+    * [x]	Tests cover trust proxy 0/1/2, header-chain mismatch, candidates/snapshots/reconciliation and HEAD/slash/case variants.
+    * [x]	No health/readiness policy change, no global login lockout, no LIVE/signing/broadcast surface.
+* Verification: `npm test` 520/520 passed (exit 0); `npm audit` 0 vulnerabilities; `git diff --check` clean. See coordination/HANDOFF.md HO-017.
+
 ⸻
 
 TRYN Development Tasks

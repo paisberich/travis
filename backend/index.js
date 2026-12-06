@@ -37,6 +37,26 @@ const SHUTDOWN_EXIT_GRACE_MS = 3_000;
 const activeDatabaseHandles = new WeakSet();
 
 /**
+ * Best-effort flush of the bounded refused-control audit aggregate (SEC-01). The flusher is
+ * deliberately small and synchronous so shutdown can call it while SQLite is still open; it never
+ * throws into the shutdown path. `flush()` resets the in-memory counters, so a second call after a
+ * rollover appends nothing and cannot double-count.
+ */
+function createAuditFlusher(app) {
+  return function flushAudit() {
+    const audit = app?.locals?.controlAudit;
+    const journal = app?.locals?.intelligencePipeline?.journal;
+    if (!audit || typeof audit.flush !== 'function' || !journal || typeof journal.append !== 'function') {
+      return { flushed: 0 };
+    }
+    const entries = audit.flush();
+    if (!Array.isArray(entries) || entries.length === 0) return { flushed: 0 };
+    for (const entry of entries) journal.append(entry);
+    return { flushed: entries.length };
+  };
+}
+
+/**
  * Idempotent, bounded, ordered shutdown.
  *
  * Order matters and is fixed:
@@ -58,6 +78,7 @@ function createShutdownController({
   scheduler = null,
   db = null,
   logger = null,
+  flushAudit = null,
   timeoutMs = SHUTDOWN_TIMEOUT_MS
 } = {}) {
   const log = logger || { info() {}, error() {} };
@@ -184,6 +205,19 @@ function createShutdownController({
     if (!backgroundDrainTimedOut && !backgroundDrainFailed) {
       log.info('shutdown: Telegram update handlers drained');
       if (scheduler) log.info('shutdown: autonomy scheduler tasks drained');
+    }
+
+    // 3b. Flush the bounded audit aggregate while SQLite is still open. This is best effort: a
+    // failure is logged and never blocks shutdown, and a repeated shutdown uses the first run.
+    if (typeof flushAudit === 'function') {
+      try {
+        const flushed = flushAudit();
+        if (flushed && flushed.flushed > 0) {
+          log.info(`shutdown: flushed ${flushed.flushed} pending security-audit row(s)`);
+        }
+      } catch (error) {
+        log.error(`shutdown: security-audit flush failed (best effort): ${error.message}`);
+      }
     }
 
     // 4. SQLite last — never while in-flight HTTP, Telegram, or scheduler work may still use it.
@@ -450,7 +484,16 @@ async function startServer({
   // have been stopped/drained and SQLite has closed last.
   server.once('error', (error) => {
     logger.error(`TRYN failed to listen on http://${BIND_HOST}:${config.apiPort}: ${error.message}`);
-    if (!shutdown) shutdown = createShutdownController({ server, telegram, scheduler: autonomyScheduler, db, logger });
+    if (!shutdown) {
+      shutdown = createShutdownController({
+        server,
+        telegram,
+        scheduler: autonomyScheduler,
+        db,
+        logger,
+        flushAudit: createAuditFlusher(app)
+      });
+    }
     const cleanup = shutdown.run('listen_error');
     cleanup.then(() => exit(1), (cleanupError) => {
       logger.error(`TRYN startup cleanup failed: ${cleanupError.message}`);
@@ -472,7 +515,14 @@ async function startServer({
     }
   });
 
-  shutdown = createShutdownController({ server, telegram, scheduler: autonomyScheduler, db, logger });
+  shutdown = createShutdownController({
+    server,
+    telegram,
+    scheduler: autonomyScheduler,
+    db,
+    logger,
+    flushAudit: createAuditFlusher(app)
+  });
   signalHandlersInstalled = installSignalHandlers({ shutdown, logger, processTarget });
   activeDatabaseHandles.add(db);
 
@@ -518,6 +568,7 @@ if (require.main === module) {
 module.exports = {
   startServer,
   createShutdownController,
+  createAuditFlusher,
   installSignalHandlers,
   scheduleProcessExit,
   BIND_HOST,

@@ -125,6 +125,15 @@ read is never replaced by a stale balance.
 - Login throttling, the expensive-read throttle, the audit cap, session cleanup, the evaluate
   guard and kill-switch hydration are per process and in memory. The read/audit maps and failure
   counters do not survive a restart; a restart also clears the wallet cache by design.
+- The login limiter evicts the least-recently-used **unblocked** source first, so rotating through
+  one-shot sources does not reset a blocked bucket. When every tracked source is blocked, the
+  oldest blocked bucket is still evicted to keep memory bounded; that residual reset requires
+  filling the map with blocked sources. Distributed attempts across many real source addresses
+  remain per-source, not globally capped: a hard global cap would let an attacker lock the
+  operator out, so the limit is documented rather than enforced with a fragile control.
+- A graceful shutdown flushes the pending audit aggregate before SQLite closes. A `SIGKILL` or any
+  abrupt crash can still lose in-memory counters accumulated since the last row or window summary;
+  already persisted audit rows remain.
 - The application is a single-instance architecture by design (SQLite, one Telegram polling
   consumer); it has no distributed leader election.
 - The security boundaries above are verified by deterministic local tests only. Host security,

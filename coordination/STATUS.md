@@ -72,6 +72,15 @@ Safety Status
 * Financial transactions: Require explicit authorization and safeguards.
 * Automated code changes: Must be reviewed and verified before integration.
 
+Batch 1 Follow-up Micro-batch — 2026-12-06
+
+* Branch `fix/security-batch-1` continues from `7e61bb47d52aed1f994dba9e2351d8141f3ca2b9`; `main` remains untouched.
+* SEC-01 audit aggregate is flushed on graceful `SIGTERM`/`SIGINT` before SQLite closes, idempotently and best-effort; `SIGKILL` can still lose in-memory counters (documented).
+* SEC-03 login eviction now evicts unblocked buckets first, preserving blocked buckets unless the whole map is blocked; no global failure cap was added to avoid operator lockout.
+* SEC-04 tests now cover candidates, snapshots, reconciliation, HEAD/trailing-slash/case variants, trust proxy 0/1/2 and topology mismatch. Health/readiness exclusions unchanged.
+* Verification: `npm test` 520/520 passed, exit 0; `npm audit` 0 vulnerabilities; `git diff --check` clean.
+* Remote CI for this micro-batch is pending verification; Batch 2 was not started. PAPER-only and the absence of signing/broadcast/execution routes are unchanged.
+
 Security Remediation Batch 1 — 2026-12-06
 
 * Branch `fix/security-batch-1` starts at `98e88f52b7cd5732d50f834dae9514a150e6fc28` on `main`; `main` was not reset, rewritten or force-pushed.
