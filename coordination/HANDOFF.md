@@ -38,7 +38,7 @@ Work Completed
 Verification
 
 * `npm test`: **520 tests, 520 passed, 0 failed**, exit 0 (506 previous + 14 new).
-* `npm audit`: result recorded below after execution.
+* `npm audit` and `npm audit --omit=dev`: **0 vulnerabilities**, exit 0.
 * `git diff --check`: clean, exit 0.
 * GitHub Actions for `5512c0b`: run `47718699383` completed **success** for both
   `Test (Node.js 22)` and `Test (Node.js 24)`.
