@@ -8,8 +8,14 @@ const { DEFAULT_MAX_GRACE_MS } = require('../paper/outcomes');
 const {
   DEFAULT_SESSION_TTL_MS,
   DEFAULT_MAX_LOGIN_ATTEMPTS,
-  DEFAULT_LOGIN_WINDOW_MS
+  DEFAULT_LOGIN_WINDOW_MS,
+  DEFAULT_MAX_LOGIN_SOURCES
 } = require('../auth/sessions');
+const {
+  DEFAULT_AUDIT_WINDOW_MS,
+  DEFAULT_AUDIT_MAX_EVENTS,
+  DEFAULT_AUDIT_MAX_SOURCES
+} = require('../system/security-audit');
 const {
   DEFAULT_MINIAPP_SESSION_TTL_MS,
   MIN_MINIAPP_SESSION_TTL_MS,
@@ -262,6 +268,69 @@ function createConfig(overrides = {}, { loadCredentialFile = false } = {}) {
         min: 1,
         max: 20,
         integer: true
+      }),
+      // Only keep proxy forwarding when the deployment has explicitly configured it. With the
+      // default 0, Express ignores X-Forwarded-For and abuse controls use the socket address.
+      trustProxyHops: numericSetting(env, 'TRYN_TRUST_PROXY_HOPS', 0, {
+        min: 0,
+        max: 10,
+        integer: true
+      }),
+      // One bounded policy for expensive reads; see docs/configuration.md.
+      readThrottle: {
+        enabled: env.TRYN_READ_THROTTLE_ENABLED !== 'false',
+        windowMs: numericSetting(env, 'TRYN_READ_THROTTLE_WINDOW_MS', 10_000, {
+          min: 1_000,
+          max: 600_000,
+          integer: true
+        }),
+        maxPerSource: numericSetting(env, 'TRYN_READ_MAX_PER_SOURCE', 60, {
+          min: 1,
+          max: 100_000,
+          integer: true
+        }),
+        maxTotal: numericSetting(env, 'TRYN_READ_MAX_TOTAL', 600, {
+          min: 1,
+          max: 1_000_000,
+          integer: true
+        }),
+        maxTrackedSources: numericSetting(env, 'TRYN_READ_MAX_TRACKED_SOURCES', 1_000, {
+          min: 1,
+          max: 100_000,
+          integer: true
+        })
+      },
+      // Bounded persistence for refused control attempts (SEC-01).
+      securityAudit: {
+        windowMs: numericSetting(env, 'TRYN_SECURITY_AUDIT_WINDOW_MS', DEFAULT_AUDIT_WINDOW_MS, {
+          min: 1_000,
+          max: 3_600_000,
+          integer: true
+        }),
+        maxEventsPerWindow: numericSetting(env, 'TRYN_SECURITY_AUDIT_MAX_EVENTS', DEFAULT_AUDIT_MAX_EVENTS, {
+          min: 1,
+          max: 500,
+          integer: true
+        }),
+        maxTrackedSources: numericSetting(env, 'TRYN_SECURITY_AUDIT_MAX_SOURCES', DEFAULT_AUDIT_MAX_SOURCES, {
+          min: 1,
+          max: 5_000,
+          integer: true
+        })
+      }
+    },
+    wallet: {
+      // A short public-balance cache bounds RPC amplification; cached values keep their original
+      // retrieval time and are marked `cached: true`.
+      cacheTtlMs: numericSetting(env, 'TRYN_WALLET_CACHE_TTL_MS', 15_000, {
+        min: 0,
+        max: 300_000,
+        integer: true
+      }),
+      errorCacheTtlMs: numericSetting(env, 'TRYN_WALLET_ERROR_CACHE_TTL_MS', 5_000, {
+        min: 0,
+        max: 60_000,
+        integer: true
       })
     },
     control: {
@@ -289,6 +358,11 @@ function createConfig(overrides = {}, { loadCredentialFile = false } = {}) {
       loginAttemptWindowMs: numericSetting(env, 'TRYN_LOGIN_ATTEMPT_WINDOW_MS', DEFAULT_LOGIN_WINDOW_MS, {
         min: 1_000,
         max: 60 * 60 * 1_000,
+        integer: true
+      }),
+      loginMaxTrackedSources: numericSetting(env, 'TRYN_LOGIN_MAX_TRACKED_SOURCES', DEFAULT_MAX_LOGIN_SOURCES, {
+        min: 1,
+        max: 100_000,
         integer: true
       })
     },

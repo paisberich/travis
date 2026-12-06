@@ -4,6 +4,9 @@ const pkg = require('../package.json');
 const { createLogger } = require('./logging/logger');
 const { address } = require('./market/normalize');
 const { createRequestGuard } = require('./intelligence/rate-limit');
+const { resolveClientSource } = require('./system/client-source');
+const { createSecurityAuditThrottle } = require('./system/security-audit');
+const { createReadThrottle, createReadThrottleMiddleware } = require('./system/read-throttle');
 const {
   SESSION_COOKIE,
   CSRF_HEADER,
@@ -59,6 +62,10 @@ function controlTokenMatches(provided, expected) {
 function createApp(config = {}) {
   const app = express();
   app.disable('x-powered-by');
+  // Proxy trust is opt-in and explicit: without it, Express ignores X-Forwarded-For and every
+  // abuse control keys on the unspoofable socket address.
+  const trustProxyHops = Number.isInteger(config.api?.trustProxyHops) ? config.api.trustProxyHops : 0;
+  if (trustProxyHops > 0) app.set('trust proxy', trustProxyHops);
   const logger = createLogger(config.logLevel || 'info');
 
   app.locals.config = config;
@@ -73,11 +80,30 @@ function createApp(config = {}) {
     minIntervalMs: config.api?.evaluateMinIntervalMs ?? 1_000,
     maxConcurrent: config.api?.evaluateMaxConcurrent ?? 1
   });
+  // Bounded admission for refused-control audit rows (SEC-01).
+  app.locals.controlAudit = config.controlAudit ?? createSecurityAuditThrottle({
+    ...(config.api?.securityAudit || {})
+  });
+  // One shared throttle for every expensive read route (SEC-04). Internal service calls never
+  // pass through this middleware; health and readiness routes are deliberately excluded.
+  const readThrottle = config.readThrottle ?? createReadThrottle(config.api?.readThrottle || {});
+  app.locals.readThrottle = readThrottle;
+  const readThrottleMiddleware = createReadThrottleMiddleware({ throttle: readThrottle });
+  const THROTTLED_READS = new Set([
+    'readIntelligenceDecisions',
+    'readPaperJournal',
+    'readPaperReconciliation',
+    'readWallet'
+  ]);
   app.locals.marketIntelligence = config.marketIntelligence || null;
   app.locals.intelligencePipeline = config.intelligencePipeline || null;
   app.locals.db = config.db || null;
   // Read-only wallet reader; constructible here so tests can inject a stub.
-  app.locals.walletReader = config.walletReader || (config.secrets ? createWalletReader({ secrets: config.secrets }) : null);
+  app.locals.walletReader = config.walletReader || (config.secrets ? createWalletReader({
+    secrets: config.secrets,
+    cacheTtlMs: config.wallet?.cacheTtlMs,
+    errorCacheTtlMs: config.wallet?.errorCacheTtlMs
+  }) : null);
 
   // Read-only Telegram Mini App sessions (Phase 5, component 2). This store is deliberately
   // separate from the operator session manager above: a Mini App session is a weaker, short-lived
@@ -258,22 +284,23 @@ function createApp(config = {}) {
     return operationalRefusal(res, decision);
   }
 
-  /** Records a refused control attempt. The presented value is never part of the record. */
+  /**
+   * Records a refused control attempt. The presented value is never part of the record.
+   * SEC-01: admission is bounded per window; repeats are counted and reported in an aggregate row
+   * instead of writing an unbounded number of journal rows from an anonymous caller.
+   */
   function auditRejectedControl(req, reason = 'unauthorized') {
     const journal = app.locals.intelligencePipeline?.journal;
     if (!journal) return;
     try {
-      journal.append({
-        stage: 'system',
-        summary: `Rejected unauthenticated ${req.method} ${req.path} (${reason}).`,
-        payload: {
-          outcome: reason === 'invalid_csrf' ? 'invalid_csrf' : 'unauthorized',
-          reason,
-          method: req.method,
-          path: req.path,
-          controlSurface: app.locals.operatorControl.enabled ? 'operator_token_required' : 'disabled'
-        }
+      const admission = app.locals.controlAudit.record({
+        source: resolveClientSource(req),
+        reason,
+        method: req.method,
+        path: req.path,
+        controlSurface: app.locals.operatorControl.enabled ? 'operator_token_required' : 'disabled'
       });
+      for (const entry of admission.events) journal.append(entry);
     } catch (error) {
       logger.error({ err: error.message, path: req.path }, 'failed to journal a rejected control request');
     }
@@ -315,7 +342,8 @@ function createApp(config = {}) {
   const readHandlers = Object.create(null);
   function mountRead(name, path, handler) {
     readHandlers[name] = handler;
-    app.get(path, handler);
+    const guards = THROTTLED_READS.has(name) ? [readThrottleMiddleware] : [];
+    app.get(path, ...guards, handler);
   }
 
   app.get('/api', (req, res) => {
@@ -839,7 +867,10 @@ function createApp(config = {}) {
     }
 
     try {
-      const result = sessionManager.login({ token: typeof req.body?.token === 'string' ? req.body.token : '' });
+      const result = sessionManager.login({
+        token: typeof req.body?.token === 'string' ? req.body.token : '',
+        source: resolveClientSource(req)
+      });
       if (!result.ok) {
         if (result.code === 'too_many_attempts') {
           res.set('Retry-After', String(Math.max(1, Math.ceil((result.retryAfterMs ?? 0) / 1_000))));
@@ -1063,7 +1094,7 @@ function createApp(config = {}) {
     }
   });
 
-  app.get('/api/market/candidates', (req, res) => {
+  app.get('/api/market/candidates', readThrottleMiddleware, (req, res) => {
     const latestScan = app.locals.marketIntelligence?.getLatestScan?.();
     if (!latestScan) {
       return res.status(404).json({
@@ -1090,7 +1121,7 @@ function createApp(config = {}) {
     });
   });
 
-  app.get('/api/market/snapshots/:tokenAddress', (req, res, next) => {
+  app.get('/api/market/snapshots/:tokenAddress', readThrottleMiddleware, (req, res, next) => {
     const snapshots = app.locals.marketIntelligence?.snapshots;
     if (!address(req.params.tokenAddress)) {
       return res.status(400).json({
@@ -1230,7 +1261,8 @@ function createApp(config = {}) {
     ['readMarketStatus', '/market/status'],
     ['readWallet', '/wallet']
   ]) {
-    app.get(`${MINIAPP_PREFIX}${readPath}`, requireMiniAppSession, readHandlers[name]);
+    const guards = THROTTLED_READS.has(name) ? [readThrottleMiddleware] : [];
+    app.get(`${MINIAPP_PREFIX}${readPath}`, ...guards, requireMiniAppSession, readHandlers[name]);
   }
 
   /**

@@ -22,12 +22,14 @@
  * unconfigured.
  */
 const crypto = require('node:crypto');
+const { normalizeClientSource } = require('../system/client-source');
 
 const SESSION_COOKIE = 'tryn_session';
 const CSRF_HEADER = 'x-tryn-csrf';
 const DEFAULT_SESSION_TTL_MS = 8 * 60 * 60 * 1_000;
 const DEFAULT_MAX_LOGIN_ATTEMPTS = 10;
 const DEFAULT_LOGIN_WINDOW_MS = 5 * 60 * 1_000;
+const DEFAULT_MAX_LOGIN_SOURCES = 1_000;
 const MIN_SESSION_TTL_MS = 60_000;
 const MAX_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1_000;
 
@@ -51,33 +53,67 @@ function bounded(value, fallback, minimum, maximum) {
 }
 
 /**
- * Bounded, queue-free throttle for failed credential attempts.
- * State is per process and in memory, so it bounds one instance rather than a fleet.
+ * Bounded, queue-free throttle for failed credential attempts (SEC-03).
+ *
+ * Failures are counted per request source instead of in one global list, so an attacker cannot
+ * lock the legitimate operator out of the login endpoint by exhausting a shared budget. The
+ * source comes from the resolver used by the route (`req.ip`): with proxy trust disabled, which
+ * is the default, it is the socket address and cannot be rotated with `X-Forwarded-For`.
+ *
+ * The tracking map is bounded; the least recently seen source is evicted. Eviction can reset an
+ * old source's counter, but it does not make guessing practical: the credential is compared in
+ * constant time and its strength is a separate control (SEC-05, Batch 2). State is per process and
+ * in memory, so it bounds one instance rather than a fleet.
  */
-function createLoginLimiter({ maxAttempts = DEFAULT_MAX_LOGIN_ATTEMPTS, windowMs = DEFAULT_LOGIN_WINDOW_MS, now = Date.now } = {}) {
-  let failures = [];
+function createLoginLimiter({
+  maxAttempts = DEFAULT_MAX_LOGIN_ATTEMPTS,
+  windowMs = DEFAULT_LOGIN_WINDOW_MS,
+  maxTrackedSources = DEFAULT_MAX_LOGIN_SOURCES,
+  now = Date.now
+} = {}) {
+  const failures = new Map();
+  const maxSources = Math.max(1, Math.floor(Number(maxTrackedSources) || DEFAULT_MAX_LOGIN_SOURCES));
 
-  function prune(at) {
-    failures = failures.filter((attempt) => at - attempt < windowMs);
+  function prune(source, at) {
+    const attempts = failures.get(source);
+    if (!attempts) return [];
+    const kept = attempts.filter((attempt) => at - attempt < windowMs);
+    if (kept.length === 0) {
+      failures.delete(source);
+      return [];
+    }
+    // Re-insert to keep Map order as least-recently-used for bounded eviction.
+    failures.delete(source);
+    failures.set(source, kept);
+    return kept;
   }
 
   return {
-    check(at = now()) {
-      prune(at);
-      if (failures.length < maxAttempts) return { allowed: true, retryAfterMs: 0 };
-      const oldest = failures[0];
-      return { allowed: false, retryAfterMs: Math.max(0, windowMs - (at - oldest)) };
+    check(source = 'unknown', at = now()) {
+      const key = normalizeClientSource(source);
+      const attempts = prune(key, at);
+      if (attempts.length < maxAttempts) return { allowed: true, retryAfterMs: 0, source: key };
+      return {
+        allowed: false,
+        retryAfterMs: Math.max(0, windowMs - (at - attempts[0])),
+        source: key
+      };
     },
-    recordFailure(at = now()) {
-      prune(at);
-      failures.push(at);
+    recordFailure(source = 'unknown', at = now()) {
+      const key = normalizeClientSource(source);
+      const attempts = prune(key, at);
+      attempts.push(at);
+      failures.set(key, attempts);
+      while (failures.size > maxSources) failures.delete(failures.keys().next().value);
     },
-    reset() {
-      failures = [];
+    reset(source) {
+      if (source === undefined) failures.clear();
+      else failures.delete(normalizeClientSource(source));
     },
     getState(at = now()) {
-      prune(at);
-      return { failures: failures.length, maxAttempts, windowMs };
+      let total = 0;
+      for (const source of [...failures.keys()]) total += prune(source, at).length;
+      return { failures: total, maxAttempts, windowMs, trackedSources: failures.size, maxTrackedSources: maxSources };
     }
   };
 }
@@ -88,6 +124,7 @@ function createSessionManager({
   ttlMs = DEFAULT_SESSION_TTL_MS,
   maxLoginAttempts = DEFAULT_MAX_LOGIN_ATTEMPTS,
   loginWindowMs = DEFAULT_LOGIN_WINDOW_MS,
+  maxLoginTrackedSources = DEFAULT_MAX_LOGIN_SOURCES,
   now = Date.now
 } = {}) {
   if (!db) throw new Error('A database connection is required for operator sessions.');
@@ -96,6 +133,7 @@ function createSessionManager({
   const limiter = createLoginLimiter({
     maxAttempts: bounded(maxLoginAttempts, DEFAULT_MAX_LOGIN_ATTEMPTS, 1, 1_000),
     windowMs: bounded(loginWindowMs, DEFAULT_LOGIN_WINDOW_MS, 1_000, 60 * 60 * 1_000),
+    maxTrackedSources: bounded(maxLoginTrackedSources, DEFAULT_MAX_LOGIN_SOURCES, 1, 100_000),
     now
   });
 
@@ -135,20 +173,21 @@ function createSessionManager({
    * Exchanges the operator credential for a session.
    * Never returns the credential, and never echoes it anywhere.
    */
-  function login({ token, at = now() } = {}) {
+  function login({ token, at = now(), source = 'unknown' } = {}) {
     if (!operatorToken) {
       return { ok: false, code: 'control_disabled', message: 'Operator sessions are disabled until TRYN_CONTROL_TOKEN is configured server-side.' };
     }
-    const gate = limiter.check(at);
+    const gate = limiter.check(source, at);
     if (!gate.allowed) {
-      return { ok: false, code: 'too_many_attempts', retryAfterMs: gate.retryAfterMs, message: 'Too many failed credential attempts. Try again later.' };
+      return { ok: false, code: 'too_many_attempts', retryAfterMs: gate.retryAfterMs, message: 'Too many failed credential attempts from this source. Try again later.' };
     }
     if (!constantTimeEquals(token, operatorToken)) {
-      limiter.recordFailure(at);
+      limiter.recordFailure(source, at);
       return { ok: false, code: 'unauthorized', message: 'A valid operator control token is required.' };
     }
 
-    limiter.reset();
+    // A successful login clears only this source, never another source's failures.
+    limiter.reset(source);
     const value = crypto.randomBytes(32).toString('hex');
     const csrfToken = crypto.randomBytes(32).toString('hex');
     const createdAt = new Date(at).toISOString();
@@ -259,6 +298,7 @@ function readCookie(cookieHeader, name = SESSION_COOKIE) {
 }
 
 module.exports = {
+  DEFAULT_MAX_LOGIN_SOURCES,
   SESSION_COOKIE,
   CSRF_HEADER,
   DEFAULT_SESSION_TTL_MS,

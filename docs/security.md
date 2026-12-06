@@ -39,8 +39,11 @@ staged readiness checklist and its current conclusion.
 - Only SHA-256 digests of the session and CSRF values are persisted, so reading the database does
   not yield a replayable session. A credential change revokes existing sessions.
 - The session lifetime is bounded (`TRYN_SESSION_TTL_MS`, default 8 hours, 1 minute to 30 days).
-  Failed logins are throttled with `429 too_many_attempts`; the throttle state is **per process** and
-  in memory.
+  Failed logins are throttled **per request source** with `429 too_many_attempts`, so an abusive
+  source cannot lock the operator out globally. The source is the socket address unless
+  `TRYN_TRUST_PROXY_HOPS` explicitly enables a trusted proxy; `X-Forwarded-For` is ignored by
+  default. The source map is bounded (least-recently-seen source evicted), and a successful login
+  clears only its own source. The throttle state is **per process** and in memory.
 - The credential is never sent to, stored by, or embedded in the browser.
 
 ## Telegram
@@ -64,7 +67,11 @@ state before an operator signs in and because the values are not secrets: `GET /
 `GET /api/paper/positions/:positionId/outcomes`, `GET /api/paper/journal`, `GET /api/auth/session`
 (whether the caller holds a session) and the read-only Mini App views behind their bearer session.
 These routes never return the operator credential, a session value, a provider key or a wallet
-secret.
+secret. The expensive subset listed under **HTTP surface** is publicly readable but throttled;
+`GET /api/wallet` additionally coalesces concurrent reads and caches the verified balance for a
+short, explicit TTL (`TRYN_WALLET_CACHE_TTL_MS`, default 15 seconds). A cached response keeps its
+original `retrievedAt` and is marked `cached: true`; an expired entry is never served, and a failed
+read is never replaced by a stale balance.
 
 ## HTTP surface
 
@@ -76,6 +83,13 @@ secret.
   plus a wall-clock budget (`400 invalid_limit`, `429 rate_limited` / `429 concurrency_limited`,
   `504 evaluate_timeout`). These limits, like the login throttle, are **per process** and in memory:
   they bound one instance, not a fleet.
+- One shared sliding-window throttle (SEC-04) covers the documented expensive reads:
+  `GET /api/intelligence/decisions`, `/api/paper/journal`, `/api/paper/reconciliation`,
+  `/api/market/candidates`, `/api/market/snapshots/:tokenAddress`, `/api/wallet` and their Mini App
+  equivalents. It returns `429 rate_limited` with `Retry-After`, enforces both a per-source and a
+  global ceiling, and keeps a bounded source map. `GET /api/health`, `/api/ready`, `/api/status`,
+  `/api/system/mode` and other light reads are not mounted on it, and internal service calls never
+  pass through HTTP middleware.
 - No CORS policy is configured; the frontend and API are intended to be served from one origin.
 - TLS termination is not implemented in the application. Behind a reverse proxy the session cookie
   is marked `Secure` from the forwarded proto header; HTTPS, host hardening and network ingress have
@@ -96,7 +110,10 @@ secret.
 - Application logs are console-only lifecycle and diagnostic facts. Provider response bodies,
   request headers, cookies, credentials and database contents are not logged.
 - The trade journal records actor, action, timestamp and outcome for accepted and refused control
-  actions; it never records the presented credential value.
+  actions; it never records the presented credential value. Refused-control audit rows are
+  deduplicated per source, reason and route within a window and capped (SEC-01): repeats are
+  counted, not written row by row, and an aggregate row reports the suppressed count and reasons.
+  Source identities are stored as a short SHA-256 reference, not a raw address.
 - Secrets belong in the runtime environment or a private file outside the repository. `.env` and
   `.env.*` files are gitignored except the placeholder `.env.example`, which contains no real
   values. No production hosting provider has been selected or verified.
@@ -105,8 +122,9 @@ secret.
 
 - Operator control is a single shared credential with a browser session in front of it: no
   per-operator identity, role scoping or credential rotation.
-- Login throttling, session cleanup, the evaluate guard and kill-switch hydration are per process
-  and in memory.
+- Login throttling, the expensive-read throttle, the audit cap, session cleanup, the evaluate
+  guard and kill-switch hydration are per process and in memory. The read/audit maps and failure
+  counters do not survive a restart; a restart also clears the wallet cache by design.
 - The application is a single-instance architecture by design (SQLite, one Telegram polling
   consumer); it has no distributed leader election.
 - The security boundaries above are verified by deterministic local tests only. Host security,

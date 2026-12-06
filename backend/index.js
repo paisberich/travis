@@ -335,7 +335,8 @@ async function startServer({
     operatorToken: config.control.token,
     ttlMs: config.auth.sessionTtlMs,
     maxLoginAttempts: config.auth.loginMaxAttempts,
-    loginWindowMs: config.auth.loginAttemptWindowMs
+    loginWindowMs: config.auth.loginAttemptWindowMs,
+    maxLoginTrackedSources: config.auth.loginMaxTrackedSources
   });
   sessionManager.pruneExpired();
 
@@ -348,7 +349,11 @@ async function startServer({
     intelligencePipeline,
     operationalState,
     sessionManager,
-    walletReader: createWalletReader({ secrets: config.secrets })
+    walletReader: createWalletReader({
+      secrets: config.secrets,
+      cacheTtlMs: config.wallet.cacheTtlMs,
+      errorCacheTtlMs: config.wallet.errorCacheTtlMs
+    })
   });
 
   app.locals.db = db;

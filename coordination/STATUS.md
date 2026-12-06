@@ -72,6 +72,14 @@ Safety Status
 * Financial transactions: Require explicit authorization and safeguards.
 * Automated code changes: Must be reviewed and verified before integration.
 
+Security Remediation Batch 1 — 2026-12-06
+
+* Branch `fix/security-batch-1` starts at `98e88f52b7cd5732d50f834dae9514a150e6fc28` on `main`; `main` was not reset, rewritten or force-pushed.
+* Implemented SEC-01 (bounded/deduplicated refused-control audit with aggregate reporting), SEC-02 (wallet TTL cache with single-flight coalescing and explicit freshness metadata), SEC-03 (per-source login throttling with opt-in proxy trust) and SEC-04 (one bounded throttle for expensive reads; health/readiness excluded).
+* Verification: `npm test` 506/506 passed, exit 0; `npm audit` 0 vulnerabilities; `git diff --check` clean.
+* Not verified yet: remote GitHub Actions for this branch, a deployed host, real RPC behavior and multi-process deployments. Batch 2 was not started.
+* PAPER/OFF boundaries, the strategy, and the absence of signing/broadcast/execution routes are unchanged.
+
 Engineering Baseline — 2026-12-06
 
 * Baseline commit: `7daf5fcb24704a3c58d64fe8bb2b47863c8a0e33` on branch `freebuff/1f97677b1c1cc26c6beb0335`.

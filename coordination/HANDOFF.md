@@ -1,5 +1,69 @@
 TRYN — Agent Handoff Log
 
+Handoff ID: HO-016
+
+* Date: 2026-12-06
+* Task ID: SEC-001 (security remediation batch 1)
+* From: Buffy (Freebuff agent)
+* To: project owner / next TRYN engineering agent
+* Status: OPEN — awaiting review; Batch 2 not started
+
+Objective
+
+Remediate only SEC-01 (unauthorized-request journal flooding), SEC-02 (wallet RPC amplification),
+SEC-03 (global login lockout) and SEC-04 (missing throttling for expensive reads) on a dedicated
+branch from `main`, with deterministic regression tests and no change to PAPER/OFF boundaries.
+
+Repository state before edits
+
+* Branch created from `origin/main`: `98e88f52b7cd5732d50f834dae9514a150e6fc28`.
+* Dedicated branch: `fix/security-batch-1`. No reset, rewrite or force-push of `main`.
+
+Work Completed
+
+* SEC-01: added `backend/system/security-audit.js`. Refused-control journal rows are deduplicated
+  per `(source hash, reason, route)` in a bounded window; repeats are counted and reported in a
+  window-cap or window-summary aggregate row, so persistence is bounded (at most
+  `maxEventsPerWindow + 2` rows per window) without silently dropping security events. The append is
+  wired through `auditRejectedControl`; no credential is recorded and sources are stored as a short
+  SHA-256 reference.
+* SEC-02: added TTL caching and single-flight coalescing to `backend/wallet/view.js`. Concurrent
+  reads share one RPC call; successful values keep their original `retrievedAt` and are marked
+  `cached: true` with `cacheAgeMs`; failures get a shorter negative TTL and are never replaced by a
+  stale balance; `invalidate()` and process restart clear the cache.
+* SEC-03: the login limiter is now per request source (`backend/system/client-source.js`), with a
+  bounded least-recently-seen source map and per-source reset on success. An abusive source cannot
+  lock out another source. Proxy trust is opt-in (`TRYN_TRUST_PROXY_HOPS`, default `0`), so
+  `X-Forwarded-For` cannot rotate the bucket unless a trusted proxy is explicitly configured.
+* SEC-04: added `backend/system/read-throttle.js`, one sliding-window middleware mounted on
+  decisions, paper journal, reconciliation, market candidates, market snapshots, wallet and their
+  Mini App equivalents. Per-source and global ceilings, bounded source map, `429 rate_limited` with
+  `Retry-After`. Health, readiness, status and system-mode reads are excluded; internal service
+  calls bypass HTTP. No second limiter was added to evaluate.
+* Configuration, `.env.example`, security/configuration/operations documentation updated. One
+  existing test was updated to the new SEC-01 semantics (12 distinct audit rows plus 6 counted
+  repeats, instead of 18 rows), and the suppressed count is asserted.
+
+Verification
+
+* `npm test`: **506 tests, 506 passed, 0 failed**, exit 0 (486 existing + 20 new).
+* `npm audit` and `npm audit --omit=dev`: **0 vulnerabilities**, exit 0.
+* `git diff --check`: clean, exit 0.
+* New regression files cover HTTP and unit behavior, concurrent wallet requests, TTL expiry,
+  negative caching, invalidation/restart, per-source login isolation, spoofed-header resistance,
+  bounded maps, Mini App routes, and preservation of the CSRF contract.
+* Not verified: GitHub Actions for this branch at the time of writing, a deployed host, real RPC
+  latency/failure behavior, and a multi-process deployment (all limiters are per process).
+
+Remaining limitations
+
+* All counters and caches are in memory and per instance; a fleet needs a shared store.
+* Distributed login attempts across many real source addresses are bounded per source, not
+  globally; credential strength (SEC-05) remains a separate Batch 2 control.
+* A pending audit-window aggregate is flushed on the next request in a later window; a crash before
+  that loses the in-memory count, though writes remain bounded.
+* Batch 2 was intentionally not started.
+
 Handoff ID: HO-014
 
 * Date: 2026-10-23

@@ -40,6 +40,20 @@ For a deliberate local PAPER evaluation:
 
 No command in this guide authorizes a live transaction, external spend, provider upgrade, or deployment.
 
+## Abuse controls and 429 responses
+
+Expensive read routes return `429 rate_limited` with a `Retry-After` header once the per-source or
+global window is exhausted. The covered routes are decisions, paper journal, reconciliation, market
+candidates, market snapshots, wallet and their Mini App equivalents; health, readiness, status and
+system-mode reads remain available for monitoring. Login failures are throttled per source, so a
+blocked source does not prevent the operator from signing in from another source.
+
+The source is the socket address by default. Set `TRYN_TRUST_PROXY_HOPS` only when a known reverse
+proxy overwrites or appends `X-Forwarded-For`; otherwise leave it at `0`. Wallet reads are coalesced
+and cached briefly, and a cached response is marked `cached: true` while keeping its original
+`retrievedAt`. All limits, counters and caches are per process and in memory, so a restart clears
+them; they bound one instance, not a fleet.
+
 ## Database lifecycle and recovery
 
 SQLite runs in WAL mode. Keep the database and its `-wal`/`-shm` sidecars together and on the same durable filesystem. Migrations are additive and ordered, and startup fails if migration or persistent risk-state initialization cannot be verified. Never copy only the main database file while it is actively being written.

@@ -30,8 +30,14 @@ function createWalletReader({
   secrets = {},
   fetchImpl = undefined,
   timeoutMs = 8_000,
+  cacheTtlMs = 15_000,
+  errorCacheTtlMs = 5_000,
   now = Date.now
 } = {}) {
+  const freshnessMs = Math.max(0, Math.min(300_000, Math.floor(Number(cacheTtlMs) || 0)));
+  const errorFreshnessMs = Math.max(0, Math.min(60_000, Math.floor(Number(errorCacheTtlMs) || 0)));
+  let cache = null;
+  let inFlight = null;
   const configuredAddress = String(secrets.walletPublicKey ?? '').trim();
   const publicKey = address(configuredAddress);
   const endpointConfig = buildEndpoint({
@@ -126,7 +132,7 @@ function createWalletReader({
    * reason, the source label, and the retrieval time. No secret, endpoint, credential or
    * error detail is ever included.
    */
-  async function getWalletView() {
+  async function buildWalletView() {
     if (!configuredAddress || !publicKey) {
       return {
         available: false,
@@ -159,9 +165,53 @@ function createWalletReader({
     };
   }
 
+  function withCacheMetadata(view, at, cached) {
+    return {
+      ...view,
+      cached,
+      cacheAgeMs: cached && cache ? Math.max(0, at - cache.storedAt) : 0
+    };
+  }
+
+  /**
+   * Cached, single-flight wallet read (SEC-02).
+   *
+   * - concurrent identical reads share one RPC round trip;
+   * - a successful value is served for `cacheTtlMs`, keeping its original `retrievedAt` and
+   *   marking the response `cached: true`, so stale data is never presented as fresh;
+   * - an explicit failure is cached for a shorter `errorCacheTtlMs` to bound RPC traffic during an
+   *   outage; an expired cache is never used as a fallback;
+   * - `invalidate()` clears the value (for credential/configuration rotation or tests).
+   */
+  async function getWalletView() {
+    const at = now();
+    if (cache && at - cache.storedAt >= 0 && at - cache.storedAt < cache.ttlMs) {
+      return withCacheMetadata(cache.view, at, true);
+    }
+    if (inFlight) return inFlight;
+
+    const pending = buildWalletView()
+      .then((view) => {
+        const completedAt = now();
+        const ttlMs = view.available ? freshnessMs : errorFreshnessMs;
+        cache = ttlMs > 0 ? { view, storedAt: completedAt, ttlMs } : null;
+        return withCacheMetadata(view, completedAt, false);
+      })
+      .finally(() => {
+        if (inFlight === pending) inFlight = null;
+      });
+    inFlight = pending;
+    return pending;
+  }
+
+  function invalidate() {
+    cache = null;
+  }
+
   return {
     configuration,
     getWalletView,
+    invalidate,
     // Exposed for tests only: proves the reader cannot sign, send or build a transaction.
     readOnly: true
   };

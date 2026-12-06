@@ -271,13 +271,39 @@ documented capability without it; nothing except operator control is hard-requir
 
 The guard is per process and in memory, so it bounds a single instance rather than a fleet.
 
+### Abuse controls (security remediation batch 1)
+
+One shared throttle covers expensive reads: decisions, paper journal, reconciliation, market
+candidates, market snapshots, wallet, and their Mini App equivalents. Health, readiness, status and
+system-mode reads are excluded, and internal service calls do not use HTTP middleware. Over the
+limit returns `429 rate_limited` with `Retry-After`. Both a per-source and a global ceiling apply;
+the source map is bounded. Failed logins are throttled per source, not globally.
+
+| Variable | Default | Notes |
+|---|---|---|
+| `TRYN_TRUST_PROXY_HOPS` | `0` | `0` ignores `X-Forwarded-For` and uses the socket address for abuse controls. Set only when a known reverse proxy overwrites/appends the header; then Express applies its rightmost-untrusted rule. Accepted range 0–10. |
+| `TRYN_READ_THROTTLE_ENABLED` | `true` | `false` disables the expensive-read throttle (not recommended in production). |
+| `TRYN_READ_THROTTLE_WINDOW_MS` | `10000` | Sliding window for the read throttle. |
+| `TRYN_READ_MAX_PER_SOURCE` | `60` | Allowed expensive reads per source per window. |
+| `TRYN_READ_MAX_TOTAL` | `600` | Global ceiling per window across all sources. |
+| `TRYN_READ_MAX_TRACKED_SOURCES` | `1000` | Bound on the in-memory source map; idle sources are evicted. |
+| `TRYN_SECURITY_AUDIT_WINDOW_MS` | `60000` | Window for bounded refused-control journal rows. |
+| `TRYN_SECURITY_AUDIT_MAX_EVENTS` | `20` | Maximum detailed audit rows per window; further attempts are counted and reported in an aggregate row. |
+| `TRYN_SECURITY_AUDIT_MAX_SOURCES` | `200` | Bound on tracked sources for audit deduplication; overflow is aggregated. |
+| `TRYN_LOGIN_MAX_TRACKED_SOURCES` | `1000` | Bound on per-source login failure counters; the least-recently-seen source is evicted. |
+| `TRYN_WALLET_CACHE_TTL_MS` | `15000` | Successful wallet read cache; cached responses keep their original `retrievedAt` and are marked `cached: true`. `0` disables caching but not concurrent-request coalescing. |
+| `TRYN_WALLET_ERROR_CACHE_TTL_MS` | `5000` | Short cache for an explicit wallet failure, bounding RPC calls during an outage. An expired entry is never used as a fallback. |
+
+All of these counters and caches are per process and in memory; a restart clears them.
+
 ### Operator session and operational state (Phase 4)
 
 | Variable | Default | Notes |
 |---|---|---|
 | `TRYN_SESSION_TTL_MS` | `28800000` (8 hours) | Browser session lifetime. Accepted range 60000 to 30 days. |
-| `TRYN_LOGIN_MAX_ATTEMPTS` | `10` | Failed credential attempts allowed inside the window before `429 too_many_attempts`. Per process and in memory. |
+| `TRYN_LOGIN_MAX_ATTEMPTS` | `10` | Failed credential attempts allowed **per source** inside the window before `429 too_many_attempts`. Per process and in memory; one source cannot lock out another. |
 | `TRYN_LOGIN_ATTEMPT_WINDOW_MS` | `300000` (5 minutes) | Window for the failed-attempt throttle. |
+| `TRYN_LOGIN_MAX_TRACKED_SOURCES` | `1000` | Bound on per-source failure counters; the least-recently-seen source is evicted. |
 | `TRYN_SERVE_FRONTEND` | `true` | Serves the TRAVIS SCOTT assets same-origin from the explicit allowlist in `backend/frontend/assets.js`, so the session cookie needs no cross-origin policy. Set `false` when the assets are hosted elsewhere. |
 
 The operational state itself has no variable: it is persisted in the database and changed through

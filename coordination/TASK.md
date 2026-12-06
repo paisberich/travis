@@ -127,6 +127,21 @@ CI-001 — Establish a reproducible GitHub Actions CI baseline
 * Verification: npm ci exit 0; npm test 486/486 passed after adding the missing `docs/security.md`; npm audit 0 vulnerabilities after patching body-parser to 2.4.0 and qs to 6.17.1. See coordination/HANDOFF.md HO-015.
 * Notes: The baseline commit 7daf5fc failed one documentation test because `docs/security.md` did not exist; the file was added without changing application code. The first remote CI run remains unverified.
 
+SEC-001 — Security remediation batch 1 (SEC-01 to SEC-04)
+
+* Status: DONE — pending owner review; Batch 2 not started
+* Owner: Buffy (Freebuff agent)
+* Branch: `fix/security-batch-1`, based on `98e88f52b7cd5732d50f834dae9514a150e6fc28` (`main`).
+* Description: Bound unauthorized-request audit persistence, add wallet caching/coalescing, replace the global login lockout with per-source throttling, and apply one bounded throttle to expensive reads.
+* Acceptance criteria:
+    * [x]	Unauthorized or malformed requests cannot create unbounded journal rows; suppressed events are reported in aggregate.
+    * [x]	Concurrent wallet reads coalesce, cached values keep their retrieval time and are marked cached, and no stale balance is served as fresh.
+    * [x]	Login failures are per source; a spoofed forwarding header cannot rotate the bucket without explicit proxy trust; CSRF is preserved.
+    * [x]	Expensive reads share one bounded throttle with documented configuration; health/readiness and internal calls are not throttled.
+    * [x]	Deterministic regression tests added; full suite and audit run.
+* Verification: `npm test` 506/506 passed (exit 0); `npm audit` 0 vulnerabilities; `git diff --check` clean. See coordination/HANDOFF.md HO-016.
+* Notes: per-process state only; no code or configuration change enables live trading, signing, broadcasting or execution routes.
+
 ⸻
 
 TRYN Development Tasks

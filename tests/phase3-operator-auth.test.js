@@ -184,10 +184,15 @@ test('R1: a missing, wrong or length-mismatched operator token is a 401 that cha
     assert.equal(pipeline.getStatus().killSwitch, false);
     assert.equal(pipeline.getStatus().openPositions, 0);
 
-    // Refusals are auditable and never contain the presented credential.
+    // Refusals are auditable and never contain the presented credential. SEC-01 bounds the
+    // persistence: each distinct (source, reason, route) is recorded once per window, while
+    // repeated attempts are counted and reported in aggregate rather than written row by row.
     const rejected = pipeline.journal.getRecent({ limit: 50, stage: 'system' })
       .filter((entry) => entry.payload?.outcome === 'unauthorized');
-    assert.equal(rejected.length, MUTATING_ROUTES.length * 3, 'every refusal must be journaled');
+    assert.equal(rejected.length, MUTATING_ROUTES.length * 2,
+      'missing and invalid credentials are each audited once per route');
+    assert.equal(app.locals.controlAudit.getState().suppressed, MUTATING_ROUTES.length,
+      'the repeated invalid-credential attempts are counted, not silently dropped');
     const auditText = JSON.stringify(pipeline.journal.getRecent({ limit: 200 }));
     assert.ok(!auditText.includes(wrongToken), 'the presented token was written to the journal');
     assert.ok(!auditText.includes(OPERATOR_TOKEN), 'the configured token was written to the journal');
