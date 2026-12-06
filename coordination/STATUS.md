@@ -79,7 +79,7 @@ Batch 1 Follow-up Micro-batch — 2026-12-06
 * SEC-03 login eviction now evicts unblocked buckets first, preserving blocked buckets unless the whole map is blocked; no global failure cap was added to avoid operator lockout.
 * SEC-04 tests now cover candidates, snapshots, reconciliation, HEAD/trailing-slash/case variants, trust proxy 0/1/2 and topology mismatch. Health/readiness exclusions unchanged.
 * Verification: `npm test` 520/520 passed, exit 0; `npm audit` 0 vulnerabilities; `git diff --check` clean.
-* Remote CI for this micro-batch is pending verification; Batch 2 was not started. PAPER-only and the absence of signing/broadcast/execution routes are unchanged.
+* GitHub Actions for `5512c0b`: run `47718699383` completed success for both Node.js 22 and Node.js 24. Batch 2 was not started; PAPER-only and the absence of signing/broadcast/execution routes are unchanged.
 
 Security Remediation Batch 1 — 2026-12-06
 

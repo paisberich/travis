@@ -153,7 +153,7 @@ SEC-002 — Batch 1 final hardening micro-batch
     * [x]	Login eviction does not reset a blocked bucket while unblocked buckets exist; all-blocked fallback is documented and tested.
     * [x]	Tests cover trust proxy 0/1/2, header-chain mismatch, candidates/snapshots/reconciliation and HEAD/slash/case variants.
     * [x]	No health/readiness policy change, no global login lockout, no LIVE/signing/broadcast surface.
-* Verification: `npm test` 520/520 passed (exit 0); `npm audit` 0 vulnerabilities; `git diff --check` clean. See coordination/HANDOFF.md HO-017.
+* Verification: `npm test` 520/520 passed (exit 0); `npm audit` 0 vulnerabilities; `git diff --check` clean; GitHub Actions run `47718699383` success on Node 22 and 24. See coordination/HANDOFF.md HO-017.
 
 ⸻
 
