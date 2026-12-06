@@ -52,8 +52,10 @@ Verification
 * New regression files cover HTTP and unit behavior, concurrent wallet requests, TTL expiry,
   negative caching, invalidation/restart, per-source login isolation, spoofed-header resistance,
   bounded maps, Mini App routes, and preservation of the CSRF contract.
-* Not verified: GitHub Actions for this branch at the time of writing, a deployed host, real RPC
-  latency/failure behavior, and a multi-process deployment (all limiters are per process).
+* GitHub Actions on `fix/security-batch-1`: run `47716365791` completed **success** for both
+  `Test (Node.js 22)` and `Test (Node.js 24)` (commit `9f91e0a`).
+* Not verified: a deployed host, real RPC latency/failure behavior, and a multi-process deployment
+  (all limiters are per process).
 
 Remaining limitations
 
