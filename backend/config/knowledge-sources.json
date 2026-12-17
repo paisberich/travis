@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "sources": [
+    { "type": "docs_page", "url": "https://solana.com/docs", "interval": 86400, "priority": 5, "trust_level": "high" },
+    { "type": "docs_page", "url": "https://docs.helius.dev", "interval": 86400, "priority": 5, "trust_level": "high" },
+    { "type": "docs_page", "url": "https://station.jup.ag/docs", "interval": 86400, "priority": 5, "trust_level": "high" },
+    { "type": "docs_page", "url": "https://docs.dexscreener.com", "interval": 86400, "priority": 4, "trust_level": "medium" },
+    { "type": "rss", "url": "https://solana.com/news/rss.xml", "interval": 3600, "priority": 4, "trust_level": "medium" },
+    { "type": "github_releases", "url": "https://github.com/solana-labs/solana/releases.atom", "interval": 3600, "priority": 4, "trust_level": "high" },
+    { "type": "status_page", "url": "https://status.solana.com", "interval": 300, "priority": 3, "trust_level": "medium" }
+  ]
+}

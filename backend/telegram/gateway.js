@@ -16,7 +16,7 @@ const { createTelegramUpdateOffsetStore } = require('./update-offset-store');
  * Builds the bot's data sources from the real backend instances injected by `backend/index.js`.
  * Each source is read-only and either returns real rows or an explicit absence.
  */
-function createBotDataSources({ operationalState = null, intelligencePipeline = null, walletReader = null } = {}) {
+function createBotDataSources({ operationalState = null, intelligencePipeline = null, walletReader = null, knowledge = null } = {}) {
   const systemOverview = () => {
     try {
       const state = operationalState && typeof operationalState.describe === 'function'
@@ -97,7 +97,30 @@ function createBotDataSources({ operationalState = null, intelligencePipeline = 
       };
     } catch { return null; }
   };
-  return { systemOverview, riskState, recentDecisions, recentPositions, recentJournal, walletView, health };
+  const knowledgeSearch = (question, limit = 5) => {
+    try { return knowledge?.store?.searchFts ? knowledge.store.searchFts(question, limit) : []; }
+    catch { return []; }
+  };
+  const knowledgeFresh = () => {
+    try {
+      const { fresh } = require('../knowledge/commands');
+      return fresh({ store: knowledge.store, firecrawl: knowledge.firecrawl });
+    } catch { return 'Knowledge library unavailable.'; }
+  };
+  const knowledgeSources = () => {
+    try {
+      const { sources } = require('../knowledge/commands');
+      return sources({ store: knowledge.store });
+    } catch { return 'Knowledge library unavailable.'; }
+  };
+  const knowledgeCompose = (question, results) => {
+    try {
+      const { composeAnswer } = require('../knowledge/commands');
+      return composeAnswer(question, results);
+    } catch { return 'Knowledge library unavailable.'; }
+  };
+  return { systemOverview, riskState, recentDecisions, recentPositions, recentJournal, walletView, health,
+    knowledgeSearch, knowledgeFresh, knowledgeSources, knowledgeCompose };
 }
 
 /**
@@ -122,7 +145,20 @@ function createTelegramGateway({
     token: appConfig?.secrets?.telegramBotToken ?? '',
     operatorChatIds: appConfig?.telegram?.operatorChatIds ?? []
   };
-  const sources = createBotDataSources({ operationalState, intelligencePipeline, walletReader });
+  let knowledge = null;
+  try {
+    if (appConfig?.db) {
+      const { createKnowledgeStore } = require('../knowledge/store');
+      const { loadSources } = require('../knowledge/sources');
+      const { createFirecrawlClient } = require('../knowledge/firecrawl');
+      const store = createKnowledgeStore({ db: appConfig.db });
+      const loaded = loadSources();
+      store.registerSources(loaded.sources);
+      const firecrawl = createFirecrawlClient({ fetchImpl, store });
+      knowledge = { store, firecrawl };
+    }
+  } catch { knowledge = null; }
+  const sources = createBotDataSources({ operationalState, intelligencePipeline, walletReader, knowledge });
   const controls = {
     getOperationalState: () => operationalState?.get?.() ?? null,
     setOperationalMode: (mode, options) => operationalState?.set?.(mode, options),

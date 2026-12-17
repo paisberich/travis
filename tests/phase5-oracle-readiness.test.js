@@ -660,8 +660,8 @@ test('the database and its migrations survive a controlled restart', async () =>
     const reader = new Database(databasePath, { readonly: true });
     const applied = reader.prepare('SELECT id FROM schema_migrations ORDER BY id').all().map((row) => row.id);
     reader.close();
-    assert.equal(applied.length, 13, 'all thirteen migration records are recorded exactly once');
-    assert.equal(applied.at(-1), '0013-phase8-scan-lifecycle');
+    assert.equal(applied.length, 14, 'all fourteen migration records are recorded exactly once');
+    assert.equal(applied.at(-1), '0014-knowledge-library');
 
     // Second run over the same file: migrations re-run as no-ops and the service comes back.
     const portTwo = await freePort();

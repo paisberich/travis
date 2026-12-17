@@ -19,7 +19,8 @@
  */
 const TELEGRAM_API_BASE = 'https://api.telegram.org';
 const READ_ONLY_COMMANDS = Object.freeze([
-  '/start', '/help', '/status', '/scheduler', '/signals', '/positions', '/trades', '/wallet', '/health'
+  '/start', '/help', '/status', '/scheduler', '/signals', '/positions', '/trades', '/wallet', '/health',
+  '/ask', '/fresh', '/sources'
 ]);
 const CONTROL_COMMANDS = Object.freeze(['/on', '/off', '/pause', '/resume', '/stop']);
 const COMMANDS = Object.freeze([...READ_ONLY_COMMANDS, ...CONTROL_COMMANDS]);
@@ -485,6 +486,25 @@ function createTelegramBot({
       }
       lines.push('NO SECRETS ARE SHOWN');
       return lines.join('\n');
+    },
+    ask(update) {
+      const raw = update && update.message && typeof update.message.text === 'string' ? update.message.text : '';
+      const { rest } = commandArgument(raw);
+      const question = String(rest || '').trim();
+      if (!question) return 'Usage: /ask <question>';
+      const search = data && typeof data.knowledgeSearch === 'function' ? data.knowledgeSearch : null;
+      const compose = data && typeof data.knowledgeCompose === 'function' ? data.knowledgeCompose : null;
+      const results = search ? (search(question, 5) || []) : [];
+      if (compose) return compose(question, results);
+      return 'Knowledge library unavailable.';
+    },
+    fresh() {
+      if (data && typeof data.knowledgeFresh === 'function') return data.knowledgeFresh();
+      return 'Knowledge library unavailable.';
+    },
+    sources() {
+      if (data && typeof data.knowledgeSources === 'function') return data.knowledgeSources();
+      return 'Knowledge library unavailable.';
     }
   };
 
@@ -498,6 +518,9 @@ function createTelegramBot({
     '/trades': HANDLERS.trades,
     '/wallet': HANDLERS.wallet,
     '/health': HANDLERS.health,
+    '/ask': HANDLERS.ask,
+    '/fresh': HANDLERS.fresh,
+    '/sources': HANDLERS.sources,
     '/on': (update) => runControl('/on', update),
     '/off': (update) => runControl('/off', update),
     '/pause': (update) => runControl('/pause', update),

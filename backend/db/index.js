@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const Database = require('better-sqlite3');
 
-const CURRENT_SCHEMA_VERSION = '13';
+const CURRENT_SCHEMA_VERSION = '14';
 
 /**
  * Ordered, additive migrations.
@@ -454,6 +454,43 @@ const MIGRATIONS = [
         ON market_scan_runs(requested_at DESC)`,
       `CREATE INDEX IF NOT EXISTS idx_market_scan_runs_status
         ON market_scan_runs(status, id DESC)`
+    ]
+  },
+  {
+    id: '0014-knowledge-library',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS sources (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        type TEXT NOT NULL,
+        url TEXT NOT NULL,
+        interval_s INTEGER NOT NULL DEFAULT 3600,
+        priority INTEGER NOT NULL DEFAULT 0,
+        trust_level TEXT
+      )`,
+      `CREATE TABLE IF NOT EXISTS documents (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source_id INTEGER,
+        url TEXT,
+        title TEXT,
+        content_md TEXT,
+        content_hash TEXT,
+        published_at TEXT,
+        fetched_at TEXT
+      )`,
+      `CREATE TABLE IF NOT EXISTS news_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source_id INTEGER,
+        url TEXT,
+        title TEXT,
+        severity TEXT,
+        content_hash TEXT,
+        created_at TEXT,
+        alerted_at TEXT
+      )`,
+      `CREATE VIRTUAL TABLE IF NOT EXISTS documents_fts USING fts5(title, content_md, content='documents', content_rowid='id')`,
+      `CREATE TRIGGER IF NOT EXISTS documents_fts_ai AFTER INSERT ON documents BEGIN INSERT INTO documents_fts(rowid, title, content_md) VALUES (new.id, new.title, new.content_md); END;`,
+      `CREATE TRIGGER IF NOT EXISTS documents_fts_ad AFTER DELETE ON documents BEGIN INSERT INTO documents_fts(documents_fts, rowid, title, content_md) VALUES ('delete', old.id, old.title, old.content_md); END;`,
+      `CREATE TRIGGER IF NOT EXISTS documents_fts_au AFTER UPDATE ON documents BEGIN INSERT INTO documents_fts(documents_fts, rowid, title, content_md) VALUES ('delete', old.id, old.title, old.content_md); INSERT INTO documents_fts(rowid, title, content_md) VALUES (new.id, new.title, new.content_md); END;`
     ]
   }
 ];

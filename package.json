@@ -5,7 +5,8 @@
   "description": "TRYN backend foundation for the TRAVIS SCOTT front-end product.",
   "scripts": {
     "start": "node backend/index.js",
-    "test": "node --test tests/*.test.js"
+    "test": "node --test tests/*.test.js",
+    "ingest": "node backend/knowledge/ingest-cli.js"
   },
   "engines": {
     "node": ">=22"
@@ -16,5 +17,8 @@
     "express": "^5.2.1",
     "supertest": "^7.3.1",
     "winston": "^3.19.0"
+  },
+  "allowScripts": {
+    "better-sqlite3@13.0.3": true
   }
 }

@@ -288,6 +288,18 @@ Batch 2 adds `tests/phase3-lifecycle-reconciliation.test.js`, which drives the r
 
 Migration `0008-phase6-telegram-controls` seeds a durable autonomy pause in the safe state. `/on` changes only operational PAPER permission, `/off` blocks new scans/evaluations, `/pause` persists an autonomy-only pause, `/resume` requires verified operational ON, PAPER mode, verified risk persistence and a released kill switch, and `/stop` requires a successful durable kill-switch write. `/on` never auto-resumes autonomy. Polling remains explicit opt-in and single-flight. Migration `0010-phase6-scheduler-jobs` records scheduled monitor/scan/evaluate runs; on startup any abandoned `running` task is marked `interrupted` and is never automatically replayed. `/scheduler` exposes bounded recent status.
 
+## Knowledge library
+
+A bounded knowledge-ingestion module lives in `backend/knowledge/`. It stores sources, documents and breaking-news items in SQLite with an FTS5 index over `title` and `content_md`. Migrations are additive and idempotent (`0014-knowledge-library`).
+
+- Source registry: versioned JSON at `config/knowledge-sources.json` (and `backend/config/knowledge-sources.json`), types `rss | github_releases | status_page | docs_page`.
+- Change detection runs before scraping: RSS/Atom parsing, ETag / If-Modified-Since, GitHub releases feeds, content hashing. Full content is fetched only for new or changed items.
+- Firecrawl client is a thin `fetch` wrapper (no SDK): `FIRECRAWL_API_KEY` is never logged; monthly credit counter persisted in `system_metadata` with hard cap `FIRECRAWL_MONTHLY_CREDIT_CAP` (default 800). At the cap it falls back to plain fetch + HTML-to-markdown and surfaces the state in `/fresh`. Max pages per run is bounded by `KNOWLEDGE_MAX_PAGES_PER_RUN` (default 20).
+- Web content is treated as data: HTML comments, hidden elements and zero-width characters are stripped before storage; provenance (source, URL, fetched_at, content_hash) is stored. Retrieved text is wrapped in explicit delimiters and cited; it is never used as system/developer instructions.
+- Breaking news is classified by keyword rules, deduped by content hash, and alerted (informational only, no trade signals) to `KNOWLEDGE_ALERT_CHAT_ID`.
+- Commands: `/ask <question>` (deferred response, FTS5 search, answer with top sources), `/fresh` (last fetch per source + credits), `/sources` (configured sources).
+- Ingestion runs separately: `npm run ingest`. Choice: a separate one-shot entrypoint triggered by the host scheduler (cron/systemd timer), not an in-process timer, because the TRYN runtime is a single long-lived process and keeping ingestion out-of-process avoids coupling it to the trading process. An in-process timer remains optional via `KNOWLEDGE_INGEST_INTERVAL_MS` if desired.
+
 ## Phase 5 — Mini App initData validation and read-only sessions (component 2)
 
 Branch `feat/phase5-miniapp-auth` adds `backend/telegram/miniapp-auth.js`, a pure, fail-closed
